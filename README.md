@@ -12,7 +12,9 @@
 - **查询**：
   - 原始点：`queryRaw(measurement, from, to, tagFilters)`，闭开区间 `[from, to)`，按时间升序。
   - 降采样/聚合：`TsQuery` + `query()`，支持 `groupBy` 标签、时间桶 `interval`、聚合 `AVG / SUM / MIN / MAX / COUNT / FIRST / LAST`、`limit`。
-- **删除与保留**：`deleteRange(measurement, from, to)`、`deleteBefore(cutoff)`、`setRetention(millis)` + `applyRetention(nowMillis)`；删除后会落盘并清理 WAL，避免重开复活。
+  - 辅助查询：`count(...)`、`latest(...)`、`tagKeys(measurement)`、`tagValues(measurement, tagKey)`。
+- **删除与保留**：`deleteRange(measurement, from, to)`、`deleteBefore(cutoff)`、`deleteMeasurement(measurement)`、`setRetention(millis)` + `applyRetention(nowMillis)`；删除后会落盘并清理 WAL，避免重开复活。
+- **自带观测**：`TsMetrics` 记录写入次数/批次数/写入点数、查询次数、错误数、慢操作环形缓存（默认阈值 50ms，可调）、flush 次数与耗时、删除点数、WAL 字节与延迟统计；`tsdb.metricsSnapshot()` 额外暴露 measurements/partitions/segments/memory_points/disk_points/points/segment_bytes/retention_millis；`tsdb.prometheusMetrics()` 输出 `ztsdb_*` 指标。
 
 ## 快速开始
 
@@ -44,6 +46,15 @@ try (Tsdb db = Tsdb.open(Path.of("/data/tsdb"), 3600_000L)) {
 ```
 
 内存库：`Tsdb.inMemory()`。
+
+### 观测
+
+```java
+db.metrics().setSlowThresholdMillis(20);
+Map<String, Object> snap = db.metricsSnapshot();
+String prom = db.prometheusMetrics();   // ztsdb_points_written_total / ztsdb_segments ...
+List<Map<String, Object>> slow = db.metrics().slowOpRows();
+```
 
 ## 写入与一致性
 

@@ -28,6 +28,64 @@ class TsdbTest {
     }
 
     @Test
+    void observabilityAndMaintenanceApis(@TempDir Path dir) {
+        try (Tsdb db = Tsdb.open(dir, 10_000)) {
+            db.write("cpu", 1000, tags("host", "a", "dc", "bj"), fields("usage", 10.0));
+            db.write("cpu", 2000, tags("host", "b", "dc", "sh"), fields("usage", 20.0));
+            db.writeBatch(List.of(
+                    new WritePoint("cpu", 3000, tags("host", "c", "dc", "bj"), fields("usage", 30.0)),
+                    new WritePoint("mem", 1000, tags("host", "a"), fields("used", 5L))));
+            assertThrows(ZTsdbException.class, () -> db.write("cpu", 4000, Map.of(), fields("usage", "bad")));
+
+            assertEquals(3, db.count("cpu", 0, 10_000, Map.of()));
+            assertEquals(2, db.count("cpu", 0, 10_000, Map.of("dc", "bj")));
+            assertEquals(3000, db.latest("cpu", Map.of()).orElseThrow().timestamp());
+            assertEquals(2000, db.latest("cpu", 0, 3000, Map.of()).orElseThrow().timestamp());
+            assertTrue(db.latest("missing", Map.of()).isEmpty());
+            assertEquals(List.of("dc", "host"), new ArrayList<>(db.tagKeys("cpu")));
+            assertEquals(List.of("bj", "sh"), new ArrayList<>(db.tagValues("cpu", "dc")));
+            assertTrue(db.tagKeys("missing").isEmpty());
+
+            db.metrics().setSlowThresholdMillis(0);
+            db.queryRaw("cpu", 0, 10_000, Map.of());
+            List<Map<String, Object>> slow = db.metrics().slowOpRows();
+            assertFalse(slow.isEmpty());
+            assertTrue(String.valueOf(slow.get(0).get("op")).contains("QUERY"));
+
+            db.flush();
+            Map<String, Object> snap = db.metricsSnapshot();
+            assertTrue(((Number) snap.get("writes_total")).longValue() >= 3);
+            assertEquals(4L, snap.get("points_written_total"));
+            assertEquals(1L, snap.get("errors_total"));
+            assertEquals(2L, snap.get("measurements"));
+            assertEquals(4L, snap.get("points"));
+            assertTrue(((Number) snap.get("segments")).longValue() >= 2);
+            assertEquals(0L, snap.get("memory_points"));
+            assertTrue(((Number) snap.get("segment_bytes")).longValue() > 0);
+            assertTrue(((Number) snap.get("wal_bytes_total")).longValue() > 0);
+            assertTrue(((Number) snap.get("flushes_total")).longValue() >= 1);
+            assertTrue(((Number) snap.get("latency_total_ms")).doubleValue() >= 0.0);
+            assertTrue(((Number) snap.get("deletes_total")).longValue() == 0L);
+
+            String prom = db.prometheusMetrics();
+            assertTrue(prom.contains("ztsdb_points_written_total 4"));
+            assertTrue(prom.contains("ztsdb_measurements 2"));
+            assertTrue(prom.contains("ztsdb_segments "));
+            assertTrue(prom.contains("ztsdb_slow_ops_cached "));
+
+            db.deleteMeasurement("cpu");
+            assertEquals(List.of("mem"), new ArrayList<>(db.measurements()));
+            assertEquals(1L, db.metricsSnapshot().get("points"));
+            assertEquals(3L, db.metricsSnapshot().get("deletes_total"));
+            db.compact();
+        }
+        try (Tsdb reopened = Tsdb.open(dir, 10_000)) {
+            assertEquals(List.of("mem"), new ArrayList<>(reopened.measurements()));
+            assertEquals(1, reopened.count("mem", 0, 10_000, Map.of()));
+        }
+    }
+
+    @Test
     void writeRawQueryTagsAndSchema() {
         try (Tsdb db = Tsdb.inMemory(1000)) {
             db.write("cpu", 1000, tags("host", "a", "dc", "bj"), fields("usage", 10.5, "cores", 4L, "ok", true, "zone", "z1"));

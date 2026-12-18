@@ -102,8 +102,8 @@ final class TsStorage {
         }
     }
 
-    void appendWal(List<Entry> entries) {
-        if (inMemory || entries == null || entries.isEmpty()) return;
+    long appendWal(List<Entry> entries) {
+        if (inMemory || entries == null || entries.isEmpty()) return 0L;
         try {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(bos);
@@ -116,11 +116,13 @@ final class TsStorage {
             ByteBuffer frame = ByteBuffer.allocate(12 + payload.length);
             frame.putInt(WAL_MAGIC).putInt(payload.length).putInt((int) crc.getValue()).put(payload);
             frame.flip();
+            int written = frame.limit();
             try (FileChannel ch = FileChannel.open(walPath, StandardOpenOption.CREATE,
                     StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
                 while (frame.hasRemaining()) ch.write(frame);
                 if (sync) ch.force(true);
             }
+            return written;
         } catch (IOException e) {
             throw new ZTsdbException("写时序 WAL 失败: " + e.getMessage(), e);
         }

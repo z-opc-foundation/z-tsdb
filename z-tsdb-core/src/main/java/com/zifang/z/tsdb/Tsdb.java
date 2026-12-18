@@ -1,5 +1,7 @@
 package com.zifang.z.tsdb;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -11,6 +13,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Predicate;
@@ -24,6 +27,7 @@ public final class Tsdb implements AutoCloseable {
     private final TsStorage storage;
     private final long partitionMillis;
     private final Map<String, MeasurementData> measurements = new LinkedHashMap<>();
+    private final TsMetrics metrics = new TsMetrics();
     private long retentionMillis = -1;
     private boolean closed;
 
@@ -151,13 +155,74 @@ public final class Tsdb implements AutoCloseable {
         return Math.floorDiv(ts, partitionMillis) * partitionMillis;
     }
 
+    public TsMetrics metrics() {
+        return metrics;
+    }
+
+    public synchronized Map<String, Object> metricsSnapshot() {
+        Map<String, Object> m = new LinkedHashMap<>(metrics.snapshot());
+        long partitions = 0, segments = 0, memoryPoints = 0, diskPoints = 0, segmentBytes = 0;
+        for (MeasurementData md : measurements.values()) {
+            for (PartitionData pd : md.partitions.values()) {
+                partitions++;
+                memoryPoints += pd.memory.size();
+                for (SegRef seg : pd.segments) {
+                    segments++;
+                    diskPoints += seg.points.size();
+                    if (!storage.inMemory() && seg.path != null) {
+                        try {
+                            segmentBytes += Files.size(seg.path);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        m.put("measurements", (long) measurements.size());
+        m.put("partitions", partitions);
+        m.put("segments", segments);
+        m.put("memory_points", memoryPoints);
+        m.put("disk_points", diskPoints);
+        m.put("points", memoryPoints + diskPoints);
+        m.put("segment_bytes", segmentBytes);
+        m.put("retention_millis", retentionMillis);
+        m.put("in_memory", storage.inMemory());
+        return Collections.unmodifiableMap(m);
+    }
+
+    public synchronized String prometheusMetrics() {
+        return metrics.prometheusText(metricsSnapshot());
+    }
+
     public synchronized void write(String measurement, long timestamp, Map<String, String> tags, Map<String, Object> fields) {
-        writeBatch(List.of(new WritePoint(measurement, timestamp, tags, fields)));
+        ensureOpen();
+        long startNanos = System.nanoTime();
+        String op = "WRITE " + measurement;
+        try {
+            writeBatchInternal(List.of(new WritePoint(measurement, timestamp, tags, fields)));
+            metrics.recordWrite(1, 1, System.nanoTime() - startNanos);
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime() - startNanos, op, e);
+            throw e;
+        }
     }
 
     public synchronized void writeBatch(List<WritePoint> batch) {
         ensureOpen();
-        if (batch == null || batch.isEmpty()) return;
+        long startNanos = System.nanoTime();
+        String op = "WRITE_BATCH";
+        try {
+            int count = writeBatchInternal(batch);
+            if (count > 0) metrics.recordWrite(count, 1, System.nanoTime() - startNanos);
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime() - startNanos, op, e);
+            throw e;
+        }
+    }
+
+    private int writeBatchInternal(List<WritePoint> batch) {
+        ensureOpen();
+        if (batch == null || batch.isEmpty()) return 0;
         List<TsStorage.Entry> entries = new ArrayList<>(batch.size());
         Map<String, Map<String, FieldType>> inferred = new LinkedHashMap<>();
         for (WritePoint wp : batch) {
@@ -192,7 +257,7 @@ public final class Tsdb implements AutoCloseable {
             RawPoint point = new RawPoint(wp.timestamp(), tags, normalizedFields);
             entries.add(new TsStorage.Entry(m, point));
         }
-        storage.appendWal(entries);
+        metrics.addWalBytes(storage.appendWal(entries));
         for (TsStorage.Entry e : entries) {
             RawPoint p = e.point();
             MeasurementData md = measurements.computeIfAbsent(e.measurement(), MeasurementData::new);
@@ -204,13 +269,40 @@ public final class Tsdb implements AutoCloseable {
             pd.memory.add(p);
             md.index(start, p);
         }
+        return entries.size();
     }
 
     public synchronized List<RawPoint> queryRaw(String measurement, long from, long to, Map<String, String> tagFilters) {
+        long startNanos = System.nanoTime();
+        String op = "QUERY_RAW " + measurement;
+        try {
+            List<RawPoint> result = queryRawInternal(measurement, from, to, tagFilters);
+            metrics.recordQuery(System.nanoTime() - startNanos, op);
+            return result;
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime() - startNanos, op, e);
+            throw e;
+        }
+    }
+
+    private List<RawPoint> queryRawInternal(String measurement, long from, long to, Map<String, String> tagFilters) {
         ensureOpen();
         MeasurementData md = measurements.get(measurement);
         if (md == null) return List.of();
         return collectPoints(md, from, to, tagFilters);
+    }
+
+    public synchronized long count(String measurement, long from, long to, Map<String, String> tagFilters) {
+        return queryRaw(measurement, from, to, tagFilters).size();
+    }
+
+    public synchronized Optional<RawPoint> latest(String measurement, long from, long to, Map<String, String> tagFilters) {
+        List<RawPoint> points = queryRaw(measurement, from, to, tagFilters);
+        return points.isEmpty() ? Optional.empty() : Optional.of(points.get(points.size() - 1));
+    }
+
+    public synchronized Optional<RawPoint> latest(String measurement, Map<String, String> tagFilters) {
+        return latest(measurement, Long.MIN_VALUE, Long.MAX_VALUE, tagFilters);
     }
 
     private List<RawPoint> collectPoints(MeasurementData md, long from, long to, Map<String, String> tagFilters) {
@@ -247,6 +339,19 @@ public final class Tsdb implements AutoCloseable {
     }
 
     public synchronized TsResult query(TsQuery q) {
+        long startNanos = System.nanoTime();
+        String op = "QUERY " + (q == null ? "null" : q.measurement() + "." + q.field());
+        try {
+            TsResult result = queryInternal(q);
+            metrics.recordQuery(System.nanoTime() - startNanos, op);
+            return result;
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime() - startNanos, op, e);
+            throw e;
+        }
+    }
+
+    private TsResult queryInternal(TsQuery q) {
         ensureOpen();
         if (q == null) throw new ZTsdbException("查询不能为空");
         if (q.field() == null || q.field().isBlank()) throw new ZTsdbException("聚合查询必须指定 field");
@@ -345,6 +450,21 @@ public final class Tsdb implements AutoCloseable {
      * 将内存中的点与已有段合并为一个新的列式段文件，清理旧段并截断 WAL。
      */
     public synchronized void flush() {
+        long startNanos = System.nanoTime();
+        try {
+            flushInternal();
+            metrics.recordFlush(System.nanoTime() - startNanos);
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime() - startNanos, "FLUSH", e);
+            throw e;
+        }
+    }
+
+    public synchronized void compact() {
+        flush();
+    }
+
+    private void flushInternal() {
         ensureOpen();
         if (storage.inMemory()) return;
         for (MeasurementData md : measurements.values()) {
@@ -378,6 +498,7 @@ public final class Tsdb implements AutoCloseable {
 
     private void deleteMatching(String measurement, Predicate<RawPoint> remove) {
         ensureOpen();
+        long removedCount = 0;
         boolean anyChanged = false;
         for (MeasurementData md : measurements.values()) {
             if (measurement != null && !md.name.equals(measurement)) continue;
@@ -386,7 +507,13 @@ public final class Tsdb implements AutoCloseable {
             for (Map.Entry<Long, PartitionData> pe : md.partitions.entrySet()) {
                 long start = pe.getKey();
                 PartitionData pd = pe.getValue();
-                if (pd.memory.removeIf(remove)) changed = true;
+                int beforeMemory = pd.memory.size();
+                pd.memory.removeIf(remove);
+                int removedMemory = beforeMemory - pd.memory.size();
+                if (removedMemory > 0) {
+                    changed = true;
+                    removedCount += removedMemory;
+                }
                 List<SegRef> keptSegs = new ArrayList<>();
                 for (SegRef seg : pd.segments) {
                     List<RawPoint> remaining = new ArrayList<>();
@@ -395,6 +522,7 @@ public final class Tsdb implements AutoCloseable {
                         keptSegs.add(seg);
                     } else {
                         changed = true;
+                        removedCount += seg.points.size() - remaining.size();
                         if (remaining.isEmpty()) {
                             storage.deleteSegment(seg.path);
                         } else {
@@ -416,9 +544,47 @@ public final class Tsdb implements AutoCloseable {
                 anyChanged = true;
             }
         }
-        if (storage.inMemory()) return;
+        if (removedCount > 0) metrics.recordDelete(removedCount);
+        if (storage.inMemory() || !anyChanged) return;
         // 落盘并清空 WAL，保证已删除数据不会在重开后从 WAL 复活
         flush();
+    }
+
+    public synchronized void deleteMeasurement(String measurement) {
+        ensureOpen();
+        if (measurement == null || measurement.isBlank()) throw new ZTsdbException("measurement 不能为空");
+        MeasurementData md = measurements.remove(measurement);
+        if (md == null) return;
+        long removed = 0;
+        for (PartitionData pd : md.partitions.values()) {
+            removed += pd.memory.size();
+            for (SegRef seg : pd.segments) {
+                removed += seg.points.size();
+                storage.deleteSegment(seg.path);
+            }
+        }
+        metrics.recordDelete(removed);
+        if (!storage.inMemory()) flushInternal();
+    }
+
+    public synchronized Set<String> tagKeys(String measurement) {
+        ensureOpen();
+        MeasurementData md = measurements.get(measurement);
+        if (md == null) return Set.of();
+        List<String> keys = new ArrayList<>(md.tagIndex.keySet());
+        Collections.sort(keys);
+        return Collections.unmodifiableSet(new LinkedHashSet<>(keys));
+    }
+
+    public synchronized Set<String> tagValues(String measurement, String tagKey) {
+        ensureOpen();
+        MeasurementData md = measurements.get(measurement);
+        if (md == null || tagKey == null) return Set.of();
+        Map<String, Set<Long>> byValue = md.tagIndex.get(tagKey);
+        if (byValue == null) return Set.of();
+        List<String> values = new ArrayList<>(byValue.keySet());
+        Collections.sort(values);
+        return Collections.unmodifiableSet(new LinkedHashSet<>(values));
     }
 
     public synchronized void setRetention(long millis) {
@@ -459,7 +625,7 @@ public final class Tsdb implements AutoCloseable {
     public synchronized void close() {
         if (closed) return;
         try {
-            flush();
+            flushInternal();
         } finally {
             closed = true;
         }
