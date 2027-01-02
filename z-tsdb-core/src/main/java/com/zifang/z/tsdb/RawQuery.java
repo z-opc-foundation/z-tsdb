@@ -18,6 +18,7 @@ public final class RawQuery {
     private final Map<String, String> tagFilters = new LinkedHashMap<>();
     private final List<TagMatcher> tagMatchers = new ArrayList<>();
     private final List<FieldMatcher> fieldMatchers = new ArrayList<>();
+    private final List<FullTextMatcher> textMatchers = new ArrayList<>();
     private java.util.function.Predicate<RawPoint> pointPredicate;
     private int limit;
     private int offset;
@@ -87,6 +88,18 @@ public final class RawQuery {
         return this;
     }
 
+    /** 字符串字段全文匹配（词元 AND 语义，支持中英文）。 */
+    public RawQuery match(String field, String query) {
+        textMatchers.add(FullTextMatcher.of(field, query));
+        return this;
+    }
+
+    public RawQuery match(FullTextMatcher matcher) {
+        if (matcher == null) throw new ZTsdbException("全文匹配器不能为 null");
+        textMatchers.add(matcher);
+        return this;
+    }
+
     public RawQuery wherePoint(java.util.function.Predicate<RawPoint> predicate) {
         this.pointPredicate = predicate;
         return this;
@@ -141,6 +154,10 @@ public final class RawQuery {
 
     public List<FieldMatcher> fieldMatchers() {
         return Collections.unmodifiableList(fieldMatchers);
+    }
+
+    public List<FullTextMatcher> textMatchers() {
+        return Collections.unmodifiableList(textMatchers);
     }
 
     public java.util.function.Predicate<RawPoint> pointPredicate() {

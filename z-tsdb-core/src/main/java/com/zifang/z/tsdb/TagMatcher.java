@@ -108,6 +108,38 @@ public final class TagMatcher {
         return matches(point.tags());
     }
 
+    /**
+     * 段级标签字典裁剪：给定某段内该标签出现过的全部值（null 或空表示段内没有该标签），
+     * 判断该段是否仍可能存在匹配点。只有能证明“整段都不可能匹配”时才返回 false。
+     */
+    boolean mayMatchDictionary(java.util.List<String> presentValues) {
+        boolean keyPresent = presentValues != null && !presentValues.isEmpty();
+        switch (op) {
+            case EQ:
+                return keyPresent && presentValues.contains(value);
+            case IN:
+                if (!keyPresent) return false;
+                for (String v : values) {
+                    if (presentValues.contains(v)) return true;
+                }
+                return false;
+            case REGEX:
+                if (!keyPresent) return false;
+                for (String v : presentValues) {
+                    if (pattern.matcher(v).matches()) return true;
+                }
+                return false;
+            case EXISTS:
+                return keyPresent;
+            case NEQ:
+            case NOT_REGEX:
+            case NOT_EXISTS:
+            default:
+                // 对缺失标签成立 / 否定语义无法只靠“出现过的值”排除整段
+                return true;
+        }
+    }
+
     public boolean matches(Map<String, String> tags) {
         String v = tags.get(key);
         return switch (op) {

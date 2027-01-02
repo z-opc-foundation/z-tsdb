@@ -6,11 +6,11 @@
 
     <groupId>io.github.yuku123</groupId>
     <artifactId>z-tsdb</artifactId>
-    <version>2.0.0</version>
+    <version>3.0.0</version>
     <packaging>pom</packaging>
 
     <name>z-tsdb :: root</name>
-    <description>自研 Java 17 内嵌时序数据库：标签索引、时间分区、manifest+WAL 崩溃恢复、列式压缩段（Gorilla）、降采样聚合与填充</description>
+    <description>自研 Java 17 零依赖时序数据库：列式块段与索引裁剪/懒加载、manifest+WAL 崩溃恢复、SQL 子集、全文检索、跨分区段合并、持久化 rollup、HTTP API 与轻量分片复制集群</description>
 
     <licenses>
         <license>

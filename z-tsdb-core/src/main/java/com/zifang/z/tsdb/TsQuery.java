@@ -33,6 +33,7 @@ public final class TsQuery {
     private final Map<String, String> tagFilters = new LinkedHashMap<>();
     private final List<TagMatcher> tagMatchers = new ArrayList<>();
     private final List<FieldMatcher> fieldMatchers = new ArrayList<>();
+    private final List<FullTextMatcher> textMatchers = new ArrayList<>();
     private final List<String> groupBy = new ArrayList<>();
     private String field;
     private long intervalMillis;
@@ -104,6 +105,12 @@ public final class TsQuery {
 
     public TsQuery filter(String field, FieldMatcher.Op op, Object value) {
         fieldMatchers.add(FieldMatcher.of(field, op, value));
+        return this;
+    }
+
+    /** 字符串字段全文匹配（词元 AND 语义），在聚合前过滤点。 */
+    public TsQuery match(String field, String query) {
+        textMatchers.add(FullTextMatcher.of(field, query));
         return this;
     }
 
@@ -187,6 +194,10 @@ public final class TsQuery {
 
     public List<String> groupBy() {
         return groupBy;
+    }
+
+    public List<FullTextMatcher> textMatchers() {
+        return textMatchers;
     }
 
     public String field() {

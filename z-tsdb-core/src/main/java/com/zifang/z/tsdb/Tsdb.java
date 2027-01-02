@@ -1,8 +1,13 @@
 package com.zifang.z.tsdb;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -17,60 +22,110 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
  * 内嵌时序数据库入口。
  *
- * <p>结构：内存分区（按 partitionMillis 切分、每分区内按 (序列, 时间戳) 去重）+ 不可变列式段；
+ * <p>结构：内存分区（按 partitionMillis 切分、每分区内按 (序列, 时间戳) 去重）+ 不可变列式段（v3 分块 + 段/块索引）；
  * 持久化由 manifest（提交点）+ WAL（预写日志）+ 段文件组成；读写通过读写锁并发，写/维护操作串行。</p>
  */
 public final class Tsdb implements AutoCloseable {
     public static final long DEFAULT_PARTITION_MILLIS = 3_600_000L;
 
     private final TsStorage storage;
+    private final Path storageDir;
+    private final Map<String, RollupRule> rollups = new LinkedHashMap<>();
     private final long partitionMillis;
     private final ReentrantReadWriteLock rw = new ReentrantReadWriteLock();
     private final Map<String, MeasurementData> measurements = new LinkedHashMap<>();
     private final TsMetrics metrics = new TsMetrics();
     private final long maxMemoryPoints;
     private final long maxWalBytes;
+    private final BlockCache blockCache;
     private volatile long retentionMillis = -1;
     private boolean closed;
     private TsStorage.ManifestData manifest;
+    private ScheduledExecutorService maintenance;
 
     private record PointKey(long timestamp, String seriesKey) {}
 
-    private record Collected(List<RawPoint> points, long scanned) {}
+    record Collected(List<RawPoint> points, long scanned) {}
+
+    private record BlockKey(String path, int block) {}
+
+    private static final class BlockCache {
+        private final int capacity;
+        private final LinkedHashMap<BlockKey, List<RawPoint>> map;
+
+        BlockCache(int capacity) {
+            this.capacity = capacity;
+            this.map = new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<BlockKey, List<RawPoint>> eldest) {
+                    return capacity > 0 && size() > capacity;
+                }
+            };
+        }
+
+        synchronized List<RawPoint> get(BlockKey key) {
+            return capacity <= 0 ? null : map.get(key);
+        }
+
+        synchronized void put(BlockKey key, List<RawPoint> points) {
+            if (capacity > 0) map.put(key, points);
+        }
+
+        synchronized int size() {
+            return map.size();
+        }
+    }
 
     private static final class SegRef {
         final Path path;
-        List<RawPoint> points;
-        long minTs;
-        long maxTs;
+        final long seq;
+        final boolean spanning;
+        final long partitionStart;
+        final SegmentCodec.Index index;
+        final List<RawPoint> eager;
+        final long minTs;
+        final long maxTs;
+        final int pointCount;
 
-        SegRef(Path path, List<RawPoint> points) {
+        SegRef(Path path, long seq, boolean spanning, SegmentCodec.Index index, List<RawPoint> eager,
+               long eagerPartitionStart) {
             this.path = path;
-            this.points = points;
-            updateStats();
+            this.seq = seq;
+            this.spanning = spanning;
+            this.index = index;
+            this.eager = eager;
+            if (index != null) {
+                this.partitionStart = index.partitionStart();
+                this.minTs = index.minTs();
+                this.maxTs = index.maxTs();
+                this.pointCount = index.pointCount();
+            } else {
+                this.partitionStart = eagerPartitionStart;
+                long mn = Long.MAX_VALUE, mx = Long.MIN_VALUE;
+                for (RawPoint p : eager) {
+                    if (p.timestamp() < mn) mn = p.timestamp();
+                    if (p.timestamp() > mx) mx = p.timestamp();
+                }
+                this.minTs = eager.isEmpty() ? Long.MAX_VALUE : mn;
+                this.maxTs = eager.isEmpty() ? Long.MIN_VALUE : mx;
+                this.pointCount = eager.size();
+            }
         }
 
-        void updateStats() {
-            if (points.isEmpty()) {
-                minTs = Long.MAX_VALUE;
-                maxTs = Long.MIN_VALUE;
-                return;
-            }
-            long mn = Long.MAX_VALUE;
-            long mx = Long.MIN_VALUE;
-            for (RawPoint p : points) {
-                if (p.timestamp() < mn) mn = p.timestamp();
-                if (p.timestamp() > mx) mx = p.timestamp();
-            }
-            minTs = mn;
-            maxTs = mx;
+        boolean overlaps(long from, long to) {
+            return !(maxTs < from || minTs >= to);
         }
     }
 
@@ -84,18 +139,47 @@ public final class Tsdb implements AutoCloseable {
         final String name;
         final MeasurementSchema schema;
         final TreeMap<Long, PartitionData> partitions = new TreeMap<>();
+        final List<SegRef> spanningSegments = new ArrayList<>();
         final Map<String, Map<String, Set<Long>>> tagIndex = new HashMap<>();
+        final Map<String, Set<String>> spanningTagValues = new HashMap<>();
 
         MeasurementData(String name) {
             this.name = name;
             this.schema = new MeasurementSchema(name);
         }
 
+        void indexTagValue(String key, String value, long partitionStart) {
+            tagIndex.computeIfAbsent(key, k -> new HashMap<>())
+                    .computeIfAbsent(value, v -> new HashSet<>())
+                    .add(partitionStart);
+        }
+
         void index(long partitionStart, RawPoint p) {
             for (Map.Entry<String, String> e : p.tags().entrySet()) {
-                tagIndex.computeIfAbsent(e.getKey(), k -> new HashMap<>())
-                        .computeIfAbsent(e.getValue(), v -> new HashSet<>())
-                        .add(partitionStart);
+                indexTagValue(e.getKey(), e.getValue(), partitionStart);
+            }
+        }
+
+        void indexSegmentTags(long partitionStart, SegmentCodec.Index idx) {
+            for (Map.Entry<String, List<String>> e : idx.tagDictionary().entrySet()) {
+                for (String v : e.getValue()) indexTagValue(e.getKey(), v, partitionStart);
+            }
+        }
+
+        void indexSpanningTags(SegRef seg) {
+            if (seg.index != null) {
+                for (Map.Entry<String, List<String>> e : seg.index.tagDictionary().entrySet()) {
+                    Set<String> vals = spanningTagValues.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
+                    vals.addAll(e.getValue());
+                }
+            } else if (seg.eager != null) {
+                for (RawPoint p : seg.eager) indexSpanningPoint(p);
+            }
+        }
+
+        void indexSpanningPoint(RawPoint p) {
+            for (Map.Entry<String, String> e : p.tags().entrySet()) {
+                spanningTagValues.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(e.getValue());
             }
         }
 
@@ -120,14 +204,17 @@ public final class Tsdb implements AutoCloseable {
 
         void rebuildTagIndex() {
             tagIndex.clear();
+            spanningTagValues.clear();
             for (Map.Entry<Long, PartitionData> pe : partitions.entrySet()) {
                 long start = pe.getKey();
                 PartitionData pd = pe.getValue();
                 for (RawPoint p : pd.memory.values()) index(start, p);
                 for (SegRef s : pd.segments) {
-                    for (RawPoint p : s.points) index(start, p);
+                    if (s.index != null) indexSegmentTags(start, s.index);
+                    else for (RawPoint p : s.eager) index(start, p);
                 }
             }
+            for (SegRef s : spanningSegments) indexSpanningTags(s);
         }
     }
 
@@ -137,6 +224,7 @@ public final class Tsdb implements AutoCloseable {
         if (options == null) throw new ZTsdbException("options 不能为空");
         TsStorage created = new TsStorage(options.dir(), options.inMemory(), options.sync(), options.exclusiveLock());
         this.storage = created;
+        this.storageDir = options.inMemory() ? null : options.dir();
         boolean ok = false;
         try {
             TsStorage.ManifestData mf = storage.readManifest();
@@ -157,6 +245,7 @@ public final class Tsdb implements AutoCloseable {
             this.retentionMillis = ret;
             this.maxMemoryPoints = options.maxMemoryPoints();
             this.maxWalBytes = options.maxWalBytes();
+            this.blockCache = new BlockCache(options.blockCacheBlocks());
             load(mf);
             if (!storage.inMemory()) {
                 boolean needWrite = manifest == null
@@ -167,9 +256,56 @@ public final class Tsdb implements AutoCloseable {
                     storage.writeManifest(manifest);
                 }
             }
+            loadRollups();
+            if (!storage.inMemory() && options.backgroundCompactionMillis() > 0) {
+                startMaintenance(options.backgroundCompactionMillis());
+            }
             ok = true;
         } finally {
             if (!ok) storage.close();
+        }
+    }
+
+    private void startMaintenance(long intervalMillis) {
+        maintenance = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "z-tsdb-maintenance");
+            t.setDaemon(true);
+            return t;
+        });
+        maintenance.scheduleWithFixedDelay(this::runMaintenance, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+    }
+
+    private void runMaintenance() {
+        Lock lock = rw.writeLock();
+        lock.lock();
+        long t0 = System.nanoTime();
+        try {
+            if (closed) return;
+            boolean did = false;
+            if (retentionMillis > 0) {
+                long cutoff = System.currentTimeMillis() - retentionMillis;
+                deleteMatching(null, p -> p.timestamp() < cutoff);
+                did = true;
+            }
+            boolean dirty = false;
+            for (MeasurementData md : measurements.values()) {
+                for (PartitionData pd : md.partitions.values()) {
+                    if (!pd.memory.isEmpty() || pd.dirty) {
+                        dirty = true;
+                        break;
+                    }
+                }
+                if (dirty) break;
+            }
+            if (dirty) {
+                flushInternal(null);
+                did = true;
+            }
+            if (did) metrics.recordBackgroundMaintenance(System.nanoTime() - t0);
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime() - t0, "MAINTENANCE", e);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -211,17 +347,14 @@ public final class Tsdb implements AutoCloseable {
             for (TsStorage.SegmentMeta meta : mf.segments()) {
                 live.add(meta.fileName());
                 Path p = storage.segmentPath(meta.fileName());
-                SegmentCodec.Decoded d;
+                SegRef seg;
                 try {
-                    d = storage.readSegment(p);
+                    seg = openSegment(p, meta.seq(), meta.spanning(), meta.measurement(), meta.partitionStart(),
+                            meta.pointCount());
                 } catch (RuntimeException e) {
                     throw new ZTsdbException("加载段文件失败 " + meta.fileName() + ": " + e.getMessage(), e);
                 }
-                if (!d.measurement().equals(meta.measurement()) || d.partitionStart() != meta.partitionStart()
-                        || d.points().size() != meta.pointCount()) {
-                    throw new ZTsdbException("段文件与 manifest 不一致: " + meta.fileName());
-                }
-                addSegment(meta.measurement(), meta.partitionStart(), p, d.points());
+                addSegment(meta.measurement(), meta.partitionStart(), seg);
             }
             storage.cleanupSegments(live);
             long walSize = storage.walSize();
@@ -238,20 +371,73 @@ public final class Tsdb implements AutoCloseable {
             // 旧版目录（无 manifest）或全新目录：扫描段目录 + 从 0 重放 WAL，稍后在构造函数里补写 manifest
             for (TsStorage.LegacySegment ls : storage.loadLegacySegments()) {
                 SegmentCodec.Decoded d = ls.decoded();
-                addSegment(d.measurement(), d.partitionStart(), ls.path(), d.points());
+                long seq = seqFromFileName(ls.path());
+                SegRef seg = new SegRef(ls.path(), seq, false, null, new ArrayList<>(d.points()), d.partitionStart());
+                addSegment(d.measurement(), d.partitionStart(), seg);
             }
             for (TsStorage.Entry e : storage.loadWalFrom(0)) addWalEntry(e);
             this.manifest = null;
         }
     }
 
-    private void addSegment(String measurement, long partitionStart, Path path, List<RawPoint> pts) {
+    private SegRef openSegment(Path p, long metaSeq, boolean spanning, String measurement, long partitionStart,
+                               long pointCount) {
+        long seq = metaSeq > 0 ? metaSeq : seqFromFileName(p);
+        SegmentCodec.Index index = SegmentCodec.tryReadIndex(p);
+        if (index != null) {
+            if (!index.measurement().equals(measurement) || index.partitionStart() != partitionStart
+                    || index.pointCount() != pointCount) {
+                throw new ZTsdbException("段文件与 manifest 不一致: " + p.getFileName());
+            }
+            return new SegRef(p, seq, spanning, index, null, partitionStart);
+        }
+        SegmentCodec.Decoded d;
+        try {
+            d = SegmentCodec.decode(Files.readAllBytes(p));
+        } catch (IOException e) {
+            throw new ZTsdbException("读取段文件失败 " + p.getFileName() + ": " + e.getMessage(), e);
+        }
+        if (!d.measurement().equals(measurement) || d.partitionStart() != partitionStart
+                || d.points().size() != pointCount) {
+            throw new ZTsdbException("段文件与 manifest 不一致: " + p.getFileName());
+        }
+        return new SegRef(p, seq, spanning, null, new ArrayList<>(d.points()), partitionStart);
+    }
+
+    private static long seqFromFileName(Path p) {
+        if (p == null) return 0;
+        String name = p.getFileName().toString();
+        int dash = name.lastIndexOf('-');
+        int dot = name.lastIndexOf('.');
+        if (dash < 0 || dot <= dash + 1) return 0;
+        try {
+            return Long.parseLong(name.substring(dash + 1, dot));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private void addSegment(String measurement, long partitionStart, SegRef seg) {
         MeasurementData md = measurements.computeIfAbsent(measurement, MeasurementData::new);
-        registerSchema(md, pts);
-        PartitionData pd = md.partitions.computeIfAbsent(partitionStart, k -> new PartitionData());
-        List<RawPoint> copy = new ArrayList<>(pts);
-        pd.segments.add(new SegRef(path, copy));
-        for (RawPoint p : copy) md.index(partitionStart, p);
+        if (seg.index != null) {
+            for (Map.Entry<String, FieldType> e : seg.index.fieldTypes().entrySet()) {
+                md.schema.registerField(e.getKey(), e.getValue());
+            }
+        } else {
+            registerSchema(md, seg.eager);
+        }
+        if (seg.spanning) {
+            md.spanningSegments.add(seg);
+            md.indexSpanningTags(seg);
+        } else {
+            PartitionData pd = md.partitions.computeIfAbsent(partitionStart, k -> new PartitionData());
+            pd.segments.add(seg);
+            if (seg.index != null) {
+                md.indexSegmentTags(partitionStart, seg.index);
+            } else {
+                for (RawPoint p : seg.eager) md.index(partitionStart, p);
+            }
+        }
     }
 
     private void addWalEntry(TsStorage.Entry e) {
@@ -276,6 +462,96 @@ public final class Tsdb implements AutoCloseable {
         return Math.floorDiv(ts, partitionMillis) * partitionMillis;
     }
 
+    // ------------------------------------------------------------------ segment scanning (lazy blocks)
+
+    /**
+     * 扫描单个段中落在 [from, to) 的点：段级时间范围 / 标签字典 / 全文 token 裁剪，v3 段按块懒加载并做块级裁剪，
+     * 块数据经 LRU 缓存。返回实际检查的点数。
+     */
+    private long scanSegment(SegRef seg, long from, long to, List<FullTextMatcher> textMatchers, Consumer<RawPoint> action) {
+        if (!seg.overlaps(from, to)) return 0;
+        if (seg.index != null && textMatchers != null) {
+            for (FullTextMatcher m : textMatchers) {
+                Set<String> dict = seg.index.textDictionary().get(m.field());
+                if (dict == null || !dict.containsAll(m.tokens())) {
+                    metrics.recordSegmentPruned();
+                    return 0;
+                }
+            }
+        }
+        if (seg.eager != null) {
+            long scanned = 0;
+            for (RawPoint p : seg.eager) {
+                long ts = p.timestamp();
+                if (ts < from || ts >= to) continue;
+                scanned++;
+                action.accept(p);
+            }
+            return scanned;
+        }
+        long scanned = 0;
+        String pathKey = seg.path.toString();
+        List<SegmentCodec.BlockMeta> blocks = seg.index.blocks();
+        for (int i = 0; i < blocks.size(); i++) {
+            SegmentCodec.BlockMeta bm = blocks.get(i);
+            if (!bm.overlaps(from, to)) {
+                metrics.recordBlockSkipped();
+                continue;
+            }
+            if (textMatchers != null && !textMatchers.isEmpty()) {
+                boolean possible = true;
+                for (FullTextMatcher m : textMatchers) {
+                    Set<String> toks = bm.textTokens().get(m.field());
+                    if (toks == null || !toks.containsAll(m.tokens())) {
+                        possible = false;
+                        break;
+                    }
+                }
+                if (!possible) {
+                    metrics.recordBlockSkipped();
+                    continue;
+                }
+            }
+            BlockKey key = new BlockKey(pathKey, i);
+            List<RawPoint> pts = blockCache.get(key);
+            if (pts == null) {
+                pts = SegmentCodec.readBlock(seg.path, bm);
+                blockCache.put(key, pts);
+                metrics.recordBlockLoad();
+            }
+            for (RawPoint p : pts) {
+                long ts = p.timestamp();
+                if (ts < from || ts >= to) continue;
+                scanned++;
+                action.accept(p);
+            }
+        }
+        return scanned;
+    }
+
+    private static boolean segmentMayMatchTags(SegRef seg, List<TagMatcher> matchers) {
+        if (matchers == null || matchers.isEmpty()) return true;
+        if (seg.index == null) return true; // 旧格式 eager 段没有段级标签字典
+        Map<String, List<String>> dict = seg.index.tagDictionary();
+        for (TagMatcher m : matchers) {
+            if (m == null) continue;
+            if (!m.mayMatchDictionary(dict.get(m.key()))) return false;
+        }
+        return true;
+    }
+
+    private List<SegRef> allSegments(MeasurementData md) {
+        List<SegRef> segs = new ArrayList<>();
+        for (PartitionData pd : md.partitions.values()) segs.addAll(pd.segments);
+        segs.addAll(md.spanningSegments);
+        segs.sort(Comparator.comparingLong(s -> s.seq));
+        return segs;
+    }
+
+    private static PointKey pointKey(RawPoint p) {
+        return new PointKey(p.timestamp(), p.seriesKey());
+    }
+
     // ------------------------------------------------------------------ observability
 
     public TsMetrics metrics() {
@@ -292,14 +568,15 @@ public final class Tsdb implements AutoCloseable {
                 for (PartitionData pd : md.partitions.values()) {
                     partitions++;
                     memoryPoints += pd.memory.size();
-                    for (SegRef seg : pd.segments) {
-                        segments++;
-                        diskPoints += seg.points.size();
-                        if (!storage.inMemory() && seg.path != null) {
-                            try {
-                                segmentBytes += Files.size(seg.path);
-                            } catch (IOException ignored) {
-                            }
+                }
+                List<SegRef> segs = allSegments(md);
+                for (SegRef seg : segs) {
+                    segments++;
+                    diskPoints += seg.pointCount;
+                    if (!storage.inMemory() && seg.path != null) {
+                        try {
+                            segmentBytes += Files.size(seg.path);
+                        } catch (IOException ignored) {
                         }
                     }
                 }
@@ -314,6 +591,8 @@ public final class Tsdb implements AutoCloseable {
             m.put("retention_millis", retentionMillis);
             m.put("in_memory", storage.inMemory());
             m.put("wal_file_bytes", storage.walSize());
+            m.put("block_cache_blocks", (long) blockCache.size());
+            m.put("block_cache_capacity", (long) blockCache.capacity);
             return Collections.unmodifiableMap(m);
         } finally {
             lock.unlock();
@@ -449,6 +728,15 @@ public final class Tsdb implements AutoCloseable {
         return queryRaw(RawQuery.builder(measurement).range(from, to).tags(tagFilters).wherePoint(pointPredicate).build());
     }
 
+    /** 全文检索便捷入口：在 [from, to) 内匹配字符串字段包含查询全部词元的原始点。 */
+    public List<RawPoint> search(String measurement, String field, String query, long from, long to) {
+        return queryRaw(RawQuery.builder(measurement).range(from, to).match(field, query).build());
+    }
+
+    public List<RawPoint> search(String measurement, String field, String query) {
+        return search(measurement, field, query, Long.MIN_VALUE, Long.MAX_VALUE);
+    }
+
     public List<RawPoint> queryRaw(RawQuery q) {
         if (q == null) throw new ZTsdbException("查询不能为空");
         long startNanos = System.nanoTime();
@@ -477,7 +765,8 @@ public final class Tsdb implements AutoCloseable {
     private Collected queryRawCollected(RawQuery q) {
         MeasurementData md = measurements.get(q.measurement());
         if (md == null) return new Collected(List.of(), 0);
-        return collectPoints(md, q.from(), q.to(), q.allTagMatchers(), q.fieldMatchers(), q.pointPredicate());
+        return collectPoints(md, q.from(), q.to(), q.allTagMatchers(), q.fieldMatchers(), q.textMatchers(),
+                q.pointPredicate());
     }
 
     private static List<RawPoint> slicePoints(List<RawPoint> in, int offset, int limit) {
@@ -520,23 +809,22 @@ public final class Tsdb implements AutoCloseable {
         Set<Long> candidates = md.candidatePartitions(tagMatchers);
         if (candidates != null && candidates.isEmpty()) return 0;
         Set<PointKey> seen = new HashSet<>();
+        for (SegRef seg : allSegments(md)) {
+            if (!segmentMayMatchTags(seg, tagMatchers)) {
+                metrics.recordSegmentPruned();
+                continue;
+            }
+            scanSegment(seg, from, to, null, p -> {
+                if (matches(p, from, to, tagMatchers, fieldMatchers, null, null)) seen.add(pointKey(p));
+            });
+        }
         for (Map.Entry<Long, PartitionData> pe : md.partitions.entrySet()) {
             long startTs = pe.getKey();
             if (startTs >= to) continue;
             if (from != Long.MIN_VALUE && startTs + partitionMillis <= from) continue;
             if (candidates != null && !candidates.contains(startTs)) continue;
-            PartitionData pd = pe.getValue();
-            for (SegRef s : pd.segments) {
-                for (RawPoint p : s.points) {
-                    if (matches(p, from, to, tagMatchers, fieldMatchers, null)) {
-                        seen.add(new PointKey(p.timestamp(), p.seriesKey()));
-                    }
-                }
-            }
-            for (RawPoint p : pd.memory.values()) {
-                if (matches(p, from, to, tagMatchers, fieldMatchers, null)) {
-                    seen.add(new PointKey(p.timestamp(), p.seriesKey()));
-                }
+            for (RawPoint p : pe.getValue().memory.values()) {
+                if (matches(p, from, to, tagMatchers, fieldMatchers, null, null)) seen.add(pointKey(p));
             }
         }
         return seen.size();
@@ -561,24 +849,25 @@ public final class Tsdb implements AutoCloseable {
                 }
                 Set<Long> candidates = md.candidatePartitions(matchers);
                 if (candidates == null || !candidates.isEmpty()) {
+                    for (SegRef seg : allSegments(md)) {
+                        if (!segmentMayMatchTags(seg, matchers)) continue;
+                        final RawPoint[] acc = {best};
+                        scanned += scanSegment(seg, from, to, null, p -> {
+                            if (matches(p, from, to, matchers, null, null, null)
+                                    && (acc[0] == null || p.timestamp() >= acc[0].timestamp())) {
+                                acc[0] = p;
+                            }
+                        });
+                        best = acc[0];
+                    }
                     for (Map.Entry<Long, PartitionData> pe : md.partitions.entrySet()) {
                         long startTs = pe.getKey();
                         if (startTs >= to) continue;
                         if (from != Long.MIN_VALUE && startTs + partitionMillis <= from) continue;
                         if (candidates != null && !candidates.contains(startTs)) continue;
-                        PartitionData pd = pe.getValue();
-                        for (SegRef s : pd.segments) {
-                            for (RawPoint p : s.points) {
-                                scanned++;
-                                if (matches(p, from, to, matchers, null, null)
-                                        && (best == null || p.timestamp() >= best.timestamp())) {
-                                    best = p;
-                                }
-                            }
-                        }
-                        for (RawPoint p : pd.memory.values()) {
+                        for (RawPoint p : pe.getValue().memory.values()) {
                             scanned++;
-                            if (matches(p, from, to, matchers, null, null)
+                            if (matches(p, from, to, matchers, null, null, null)
                                     && (best == null || p.timestamp() >= best.timestamp())) {
                                 best = p;
                             }
@@ -601,30 +890,34 @@ public final class Tsdb implements AutoCloseable {
     }
 
     private Collected collectPoints(MeasurementData md, long from, long to, List<TagMatcher> tagMatchers,
-                                    List<FieldMatcher> fieldMatchers, Predicate<RawPoint> pointPredicate) {
+                                    List<FieldMatcher> fieldMatchers, List<FullTextMatcher> textMatchers,
+                                    Predicate<RawPoint> pointPredicate) {
         Set<Long> candidates = md.candidatePartitions(tagMatchers);
         if (candidates != null && candidates.isEmpty()) return new Collected(List.of(), 0);
         long scanned = 0;
         LinkedHashMap<PointKey, RawPoint> byKey = new LinkedHashMap<>();
+        // 段按写入序号从旧到新扫描（跨分区段通常更旧），同 (序列, 时间戳) 后者覆盖前者
+        for (SegRef seg : allSegments(md)) {
+            if (!segmentMayMatchTags(seg, tagMatchers)) {
+                metrics.recordSegmentPruned();
+                continue;
+            }
+            scanned += scanSegment(seg, from, to, textMatchers, p -> {
+                if (matches(p, from, to, tagMatchers, fieldMatchers, textMatchers, pointPredicate)) {
+                    byKey.put(pointKey(p), p);
+                }
+            });
+        }
+        // 内存点后写入，覆盖段内同 (序列, 时间戳) 的旧值（last-write-wins）
         for (Map.Entry<Long, PartitionData> pe : md.partitions.entrySet()) {
             long startTs = pe.getKey();
             if (startTs >= to) continue;
             if (from != Long.MIN_VALUE && startTs + partitionMillis <= from) continue;
             if (candidates != null && !candidates.contains(startTs)) continue;
-            PartitionData pd = pe.getValue();
-            for (SegRef s : pd.segments) {
-                for (RawPoint p : s.points) {
-                    scanned++;
-                    if (matches(p, from, to, tagMatchers, fieldMatchers, pointPredicate)) {
-                        byKey.put(new PointKey(p.timestamp(), p.seriesKey()), p);
-                    }
-                }
-            }
-            // 内存点后写入，覆盖段内同 (序列, 时间戳) 的旧值（last-write-wins）
-            for (RawPoint p : pd.memory.values()) {
+            for (RawPoint p : pe.getValue().memory.values()) {
                 scanned++;
-                if (matches(p, from, to, tagMatchers, fieldMatchers, pointPredicate)) {
-                    byKey.put(new PointKey(p.timestamp(), p.seriesKey()), p);
+                if (matches(p, from, to, tagMatchers, fieldMatchers, textMatchers, pointPredicate)) {
+                    byKey.put(pointKey(p), p);
                 }
             }
         }
@@ -634,7 +927,8 @@ public final class Tsdb implements AutoCloseable {
     }
 
     private static boolean matches(RawPoint p, long from, long to, List<TagMatcher> tagMatchers,
-                                   List<FieldMatcher> fieldMatchers, Predicate<RawPoint> pointPredicate) {
+                                   List<FieldMatcher> fieldMatchers, List<FullTextMatcher> textMatchers,
+                                   Predicate<RawPoint> pointPredicate) {
         if (p.timestamp() < from || p.timestamp() >= to) return false;
         if (tagMatchers != null) {
             for (TagMatcher m : tagMatchers) {
@@ -646,8 +940,50 @@ public final class Tsdb implements AutoCloseable {
                 if (!m.matches(p)) return false;
             }
         }
+        if (textMatchers != null) {
+            for (FullTextMatcher m : textMatchers) {
+                if (!m.matches(p)) return false;
+            }
+        }
         if (pointPredicate != null && !pointPredicate.test(p)) return false;
         return true;
+    }
+
+    // ------------------------------------------------------------------ SQL & internal query hooks
+
+    /** 执行 SQL 子集查询（详见 README「SQL 查询」）。 */
+    public SqlResult querySql(String sql) {
+        if (sql == null || sql.isBlank()) throw new ZTsdbException("SQL 不能为空");
+        long startNanos = System.nanoTime();
+        String op = "SQL";
+        Lock lock = rw.readLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            SqlResult result = SqlEngine.execute(this, sql);
+            metrics.recordQuery(System.nanoTime() - startNanos, op, result.scannedPoints(), result.rowCount());
+            return result;
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime() - startNanos, op, e);
+            throw e;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** SqlEngine 专用：在已持有读锁的前提下收集原始点。 */
+    Collected collectForSql(String measurement, long from, long to, List<TagMatcher> tagMatchers,
+                            List<FieldMatcher> fieldMatchers, List<FullTextMatcher> textMatchers,
+                            Predicate<RawPoint> pointPredicate) {
+        MeasurementData md = measurements.get(measurement);
+        if (md == null) return new Collected(List.of(), 0);
+        return collectPoints(md, from, to, tagMatchers, fieldMatchers, textMatchers, pointPredicate);
+    }
+
+    /** SqlEngine 专用：在已持有读锁的前提下读取字段 schema。 */
+    MeasurementSchema schemaForSql(String measurement) {
+        MeasurementData md = measurements.get(measurement);
+        return md == null ? null : md.schema;
     }
 
     // ------------------------------------------------------------------ aggregate query
@@ -700,7 +1036,8 @@ public final class Tsdb implements AutoCloseable {
             }
             if (bucketCount > 2_000_000) throw new ZTsdbException("fill 时间桶数量过大: " + bucketCount);
         }
-        Collected collected = collectPoints(md, q.from(), q.to(), q.allTagMatchers(), q.fieldMatchers(), null);
+        Collected collected = collectPoints(md, q.from(), q.to(), q.allTagMatchers(), q.fieldMatchers(),
+                q.textMatchers(), null);
         scannedOut[0] = collected.scanned();
         List<RawPoint> points = collected.points();
         Map<String, Map<String, String>> groupTags = new LinkedHashMap<>();
@@ -797,9 +1134,9 @@ public final class Tsdb implements AutoCloseable {
         }
     }
 
-    private record Sample(long timestamp, double value) {}
+    record Sample(long timestamp, double value) {}
 
-    private static TsResult.Bucket aggregate(TsQuery.Agg agg, double quantile, long bucketStart, List<Sample> samples) {
+    static TsResult.Bucket aggregate(TsQuery.Agg agg, double quantile, long bucketStart, List<Sample> samples) {
         int n = samples.size();
         double value;
         switch (agg) {
@@ -867,7 +1204,7 @@ public final class Tsdb implements AutoCloseable {
         return new TsResult.Bucket(bucketStart, value, n);
     }
 
-    private static double orderStatistic(List<Sample> samples, double q) {
+    static double orderStatistic(List<Sample> samples, double q) {
         int n = samples.size();
         double[] vs = new double[n];
         for (int i = 0; i < n; i++) vs[i] = samples.get(i).value();
@@ -879,7 +1216,7 @@ public final class Tsdb implements AutoCloseable {
         return vs[lo] + (vs[hi] - vs[lo]) * (pos - lo);
     }
 
-    private static double counterIncrease(List<Sample> samples) {
+    static double counterIncrease(List<Sample> samples) {
         int n = samples.size();
         if (n < 2) return 0.0;
         double inc = 0.0;
@@ -894,9 +1231,7 @@ public final class Tsdb implements AutoCloseable {
 
     // ------------------------------------------------------------------ flush / compact / commit
 
-    /**
-     * 将内存中的点与旧段合并为新的列式段文件，清理旧段并截断 WAL。
-     */
+    /** 将内存中的点与旧段合并为新的列式段文件，清理旧段并截断 WAL。 */
     public void flush() {
         long startNanos = System.nanoTime();
         Lock lock = rw.writeLock();
@@ -917,46 +1252,206 @@ public final class Tsdb implements AutoCloseable {
         flush();
     }
 
+    /**
+     * 跨分区段合并：把指定 measurement 内与 [from, to) 有交集的持久化段（含跨分区段）合并为一个跨分区段，
+     * 同时先把所有内存点落盘，最后一次提交。返回合并后的点数；没有可合并（候选段 &lt;= 1）时返回 0。
+     */
+    public int compactRange(String measurement, long from, long to) {
+        if (measurement == null || measurement.isBlank()) throw new ZTsdbException("measurement 不能为空");
+        if (from >= to) throw new ZTsdbException("compactRange 需要 from < to");
+        Lock lock = rw.writeLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            if (storage.inMemory()) return 0;
+            MeasurementData md = measurements.get(measurement);
+            if (md == null) return 0;
+            List<Path> obsolete = new ArrayList<>();
+            long[] removed = new long[1];
+            boolean flushed = prepareRewrite(obsolete, null, null, removed);
+            List<SegRef> candidates = new ArrayList<>();
+            for (Map.Entry<Long, PartitionData> pe : md.partitions.entrySet()) {
+                long start = pe.getKey();
+                if (start >= to) continue;
+                if (from != Long.MIN_VALUE && start + partitionMillis <= from) continue;
+                for (SegRef seg : pe.getValue().segments) {
+                    if (seg.overlaps(from, to)) candidates.add(seg);
+                }
+            }
+            for (SegRef seg : md.spanningSegments) {
+                if (seg.overlaps(from, to)) candidates.add(seg);
+            }
+            if (candidates.size() <= 1) {
+                if (flushed || !obsolete.isEmpty()) commit(obsolete, storage.walSize());
+                return 0;
+            }
+            candidates.sort(Comparator.comparingLong(s -> s.seq));
+            LinkedHashMap<PointKey, RawPoint> merged = new LinkedHashMap<>();
+            for (SegRef seg : candidates) {
+                scanSegment(seg, Long.MIN_VALUE, Long.MAX_VALUE, null, p -> merged.put(pointKey(p), p));
+            }
+            // 从模型中摘除候选段
+            Set<SegRef> candidateSet = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            candidateSet.addAll(candidates);
+            Iterator<Map.Entry<Long, PartitionData>> pit = md.partitions.entrySet().iterator();
+            while (pit.hasNext()) {
+                Map.Entry<Long, PartitionData> pe = pit.next();
+                PartitionData pd = pe.getValue();
+                pd.segments.removeIf(candidateSet::contains);
+                if (pd.segments.isEmpty() && pd.memory.isEmpty()) pit.remove();
+            }
+            md.spanningSegments.removeIf(candidateSet::contains);
+            for (SegRef seg : candidates) if (seg.path != null) obsolete.add(seg.path);
+
+            List<RawPoint> all = new ArrayList<>(merged.values());
+            all.sort(Comparator.comparingLong(RawPoint::timestamp));
+            int total = all.size();
+            if (!all.isEmpty()) {
+                long firstPartition = partitionStart(all.get(0).timestamp());
+                Map<String, FieldType> schemaCopy = new LinkedHashMap<>(md.schema.fields());
+                Path newPath = storage.writeSegment(md.name, firstPartition, all, schemaCopy);
+                SegRef spanning = new SegRef(newPath, seqFromFileName(newPath), true,
+                        SegmentCodec.tryReadIndex(newPath), null, firstPartition);
+                md.spanningSegments.add(spanning);
+            }
+            md.rebuildTagIndex();
+            commit(obsolete, storage.walSize());
+            return total;
+        } catch (RuntimeException e) {
+            metrics.recordError(System.nanoTime(), "COMPACT_RANGE", e);
+            throw e;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     private void flushInternal(List<Path> obsoleteIn) {
         ensureOpen();
         if (storage.inMemory()) return;
         List<Path> obsolete = obsoleteIn == null ? new ArrayList<>() : obsoleteIn;
-        long walSize = storage.walSize();
-        boolean changed = false;
+        long[] removed = new long[1];
+        boolean changed = prepareRewrite(obsolete, null, null, removed);
+        if (!changed && obsolete.isEmpty()) return;
+        commit(obsolete, storage.walSize());
+    }
+
+    /**
+     * 重写受影响的分区（内存点 + 旧段合并去重 → 新段；或按 remove 谓词剔除点；跨分区段在删除时同样过滤重写）。
+     * 只写新段文件并更新内存模型，不写 manifest；由调用方统一 commit。
+     */
+    private boolean prepareRewrite(List<Path> obsolete, Predicate<RawPoint> remove, String onlyMeasurement,
+                                   long[] removedOut) {
+        ensureOpen();
+        if (storage.inMemory()) {
+            if (remove == null) return false;
+            boolean any = false;
+            for (MeasurementData md : measurements.values()) {
+                if (onlyMeasurement != null && !md.name.equals(onlyMeasurement)) continue;
+                boolean mdChanged = false;
+                Iterator<Map.Entry<Long, PartitionData>> it = md.partitions.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<Long, PartitionData> pe = it.next();
+                    PartitionData pd = pe.getValue();
+                    int before = pd.memory.size();
+                    if (before > 0 && pd.memory.values().removeIf(remove)) {
+                        removedOut[0] += before - pd.memory.size();
+                        mdChanged = true;
+                    }
+                    if (pd.memory.isEmpty() && pd.segments.isEmpty()) it.remove();
+                }
+                if (mdChanged) {
+                    md.rebuildTagIndex();
+                    any = true;
+                }
+            }
+            return any;
+        }
+        boolean any = false;
         for (MeasurementData md : measurements.values()) {
-            Iterator<Map.Entry<Long, PartitionData>> it = md.partitions.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<Long, PartitionData> pe = it.next();
+            Predicate<RawPoint> effRemove = remove;
+            if (remove != null && onlyMeasurement != null && !md.name.equals(onlyMeasurement)) {
+                effRemove = null; // 其他 measurement 仅落盘内存点，保证 WAL 可截断
+            }
+            if (effRemove != null && !md.spanningSegments.isEmpty()) {
+                // 存在跨分区段时：先把全 measurement 的点按 seq 合并去重（内存最新）再统一过滤。
+                // 若确有删除，则整测量重写为一个新跨分区段，避免新段 seq 覆盖更新的普通分区段造成旧值复活。
+                List<SegRef> allSegs = allSegments(md);
+                LinkedHashMap<PointKey, RawPoint> mergedAll = new LinkedHashMap<>();
+                for (SegRef seg : allSegs) {
+                    scanSegment(seg, Long.MIN_VALUE, Long.MAX_VALUE, null, p -> mergedAll.put(pointKey(p), p));
+                }
+                for (PartitionData pd : md.partitions.values()) {
+                    for (RawPoint p : pd.memory.values()) mergedAll.put(pointKey(p), p);
+                }
+                int beforeAll = mergedAll.size();
+                boolean removedAny = mergedAll.values().removeIf(effRemove);
+                if (removedAny) {
+                    removedOut[0] += beforeAll - mergedAll.size();
+                    for (SegRef seg : allSegs) if (seg.path != null) obsolete.add(seg.path);
+                    md.spanningSegments.clear();
+                    Iterator<Map.Entry<Long, PartitionData>> pit = md.partitions.entrySet().iterator();
+                    while (pit.hasNext()) {
+                        PartitionData pd = pit.next().getValue();
+                        pd.segments.clear();
+                        pd.memory.clear();
+                        pd.dirty = false;
+                        pit.remove();
+                    }
+                    if (!mergedAll.isEmpty()) {
+                        List<RawPoint> all = new ArrayList<>(mergedAll.values());
+                        all.sort(Comparator.comparingLong(RawPoint::timestamp));
+                        long firstPartition = partitionStart(all.get(0).timestamp());
+                        Map<String, FieldType> schemaCopy = new LinkedHashMap<>(md.schema.fields());
+                        Path newPath = storage.writeSegment(md.name, firstPartition, all, schemaCopy);
+                        md.spanningSegments.add(new SegRef(newPath, seqFromFileName(newPath), true,
+                                SegmentCodec.tryReadIndex(newPath), null, firstPartition));
+                    }
+                    md.rebuildTagIndex();
+                    any = true;
+                    continue;
+                }
+            }
+            boolean mdChanged = false;
+            for (Map.Entry<Long, PartitionData> pe : new ArrayList<>(md.partitions.entrySet())) {
                 long start = pe.getKey();
                 PartitionData pd = pe.getValue();
-                if (pd.memory.isEmpty() && !pd.dirty) continue;
+                if (effRemove == null && pd.memory.isEmpty() && !pd.dirty) continue;
+                List<SegRef> segs = new ArrayList<>(pd.segments);
+                segs.sort(Comparator.comparingLong(s -> s.seq));
                 LinkedHashMap<PointKey, RawPoint> merged = new LinkedHashMap<>();
-                for (SegRef s : pd.segments) {
-                    for (RawPoint p : s.points) merged.put(new PointKey(p.timestamp(), p.seriesKey()), p);
+                for (SegRef seg : segs) {
+                    scanSegment(seg, Long.MIN_VALUE, Long.MAX_VALUE, null, p -> merged.put(pointKey(p), p));
                 }
-                for (RawPoint p : pd.memory.values()) {
-                    merged.put(new PointKey(p.timestamp(), p.seriesKey()), p);
+                for (RawPoint p : pd.memory.values()) merged.put(pointKey(p), p);
+                if (effRemove != null) {
+                    int before = merged.size();
+                    boolean removedAny = merged.values().removeIf(effRemove);
+                    if (removedAny) removedOut[0] += before - merged.size();
+                    // 删除没有命中本分区时，若还有未落盘内存点也必须重写（后续 commit 会截断 WAL）
+                    if (!removedAny && pd.memory.isEmpty() && !pd.dirty) continue;
                 }
-                for (SegRef old : pd.segments) {
-                    if (old.path != null) obsolete.add(old.path);
-                }
+                for (SegRef old : pd.segments) if (old.path != null) obsolete.add(old.path);
+                List<RawPoint> all = new ArrayList<>(merged.values());
+                all.sort(Comparator.comparingLong(RawPoint::timestamp));
                 pd.segments.clear();
                 pd.memory.clear();
                 pd.dirty = false;
-                changed = true;
-                if (merged.isEmpty()) {
-                    it.remove();
-                    continue;
+                if (all.isEmpty()) {
+                    md.partitions.remove(start);
+                } else {
+                    Map<String, FieldType> schemaCopy = new LinkedHashMap<>(md.schema.fields());
+                    Path newPath = storage.writeSegment(md.name, start, all, schemaCopy);
+                    pd.segments.add(new SegRef(newPath, seqFromFileName(newPath), false,
+                            SegmentCodec.tryReadIndex(newPath), null, start));
                 }
-                List<RawPoint> all = new ArrayList<>(merged.values());
-                all.sort(Comparator.comparingLong(RawPoint::timestamp));
-                Map<String, FieldType> schemaCopy = new LinkedHashMap<>(md.schema.fields());
-                Path newPath = storage.writeSegment(md.name, start, all, schemaCopy);
-                pd.segments.add(new SegRef(newPath, all));
+                mdChanged = true;
+            }
+            if (mdChanged) {
+                md.rebuildTagIndex();
+                any = true;
             }
         }
-        if (!changed && obsolete.isEmpty()) return;
-        commit(obsolete, walSize);
+        return any;
     }
 
     private void commit(List<Path> obsolete, long walSize) {
@@ -977,13 +1472,16 @@ public final class Tsdb implements AutoCloseable {
         List<TsStorage.SegmentMeta> metas = new ArrayList<>();
         for (MeasurementData md : measurements.values()) {
             for (Map.Entry<Long, PartitionData> pe : md.partitions.entrySet()) {
-                long start = pe.getKey();
-                PartitionData pd = pe.getValue();
-                for (SegRef seg : pd.segments) {
+                for (SegRef seg : pe.getValue().segments) {
                     if (seg.path == null) continue;
-                    metas.add(new TsStorage.SegmentMeta(seg.path.getFileName().toString(), md.name, start,
-                            seg.minTs, seg.maxTs, seg.points.size()));
+                    metas.add(new TsStorage.SegmentMeta(seg.path.getFileName().toString(), md.name,
+                            seg.partitionStart, seg.minTs, seg.maxTs, seg.pointCount, seg.seq, seg.spanning));
                 }
+            }
+            for (SegRef seg : md.spanningSegments) {
+                if (seg.path == null) continue;
+                metas.add(new TsStorage.SegmentMeta(seg.path.getFileName().toString(), md.name,
+                        seg.partitionStart, seg.minTs, seg.maxTs, seg.pointCount, seg.seq, seg.spanning));
             }
         }
         return new TsStorage.ManifestData(partitionMillis, retentionMillis, storage.nextSegmentSeq(), walOffset, metas);
@@ -1032,56 +1530,12 @@ public final class Tsdb implements AutoCloseable {
     }
 
     private void deleteMatching(String measurement, Predicate<RawPoint> remove) {
-        long removedCount = 0;
+        long[] removed = new long[1];
         List<Path> obsolete = new ArrayList<>();
-        boolean anyChanged = false;
-        for (MeasurementData md : measurements.values()) {
-            if (measurement != null && !md.name.equals(measurement)) continue;
-            boolean mdChanged = false;
-            Iterator<Map.Entry<Long, PartitionData>> it = md.partitions.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<Long, PartitionData> pe = it.next();
-                PartitionData pd = pe.getValue();
-                int beforeMemory = pd.memory.size();
-                if (beforeMemory > 0 && pd.memory.values().removeIf(remove)) {
-                    removedCount += beforeMemory - pd.memory.size();
-                    mdChanged = true;
-                    pd.dirty = true;
-                }
-                List<SegRef> keptSegs = new ArrayList<>(pd.segments.size());
-                for (SegRef seg : pd.segments) {
-                    List<RawPoint> remaining = new ArrayList<>(seg.points.size());
-                    for (RawPoint p : seg.points) {
-                        if (!remove.test(p)) remaining.add(p);
-                    }
-                    if (remaining.size() == seg.points.size()) {
-                        keptSegs.add(seg);
-                    } else {
-                        removedCount += seg.points.size() - remaining.size();
-                        mdChanged = true;
-                        if (remaining.isEmpty()) {
-                            if (seg.path != null) obsolete.add(seg.path);
-                        } else {
-                            seg.points = remaining;
-                            seg.updateStats();
-                            keptSegs.add(seg);
-                            pd.dirty = true;
-                        }
-                    }
-                }
-                pd.segments.clear();
-                pd.segments.addAll(keptSegs);
-                if (pd.memory.isEmpty() && pd.segments.isEmpty()) it.remove();
-            }
-            if (mdChanged) {
-                md.rebuildTagIndex();
-                anyChanged = true;
-            }
-        }
-        if (removedCount > 0) metrics.recordDelete(removedCount);
-        if (storage.inMemory() || !anyChanged) return;
-        // 落盘并提交 manifest + 清空 WAL，保证已删除数据不会在重开后复活
-        flushInternal(obsolete);
+        boolean changed = prepareRewrite(obsolete, remove, measurement, removed);
+        if (removed[0] > 0) metrics.recordDelete(removed[0]);
+        if (storage.inMemory() || (!changed && obsolete.isEmpty())) return;
+        commit(obsolete, storage.walSize());
     }
 
     public void deleteMeasurement(String measurement) {
@@ -1097,15 +1551,297 @@ public final class Tsdb implements AutoCloseable {
             for (PartitionData pd : md.partitions.values()) {
                 removed += pd.memory.size();
                 for (SegRef seg : pd.segments) {
-                    removed += seg.points.size();
+                    removed += seg.pointCount;
                     if (seg.path != null) obsolete.add(seg.path);
                 }
             }
+            for (SegRef seg : md.spanningSegments) {
+                removed += seg.pointCount;
+                if (seg.path != null) obsolete.add(seg.path);
+            }
             metrics.recordDelete(removed);
-            if (!storage.inMemory()) flushInternal(obsolete);
+            if (!storage.inMemory()) {
+                long[] removedDummy = new long[1];
+                prepareRewrite(obsolete, null, null, removedDummy);
+                commit(obsolete, storage.walSize());
+            }
         } finally {
             lock.unlock();
         }
+    }
+
+    // ------------------------------------------------------------------ persistent rollups
+
+    private static final String ROLLUPS_FILE = "rollups.json";
+
+    /**
+     * 新增持久化降采样规则：把 source 字段按 intervalMillis 桶用 agg 聚合后写入 target 的同标签序列。
+     * 规则与 watermark 持久化到数据目录 rollups.json（内存模式仅存内存）。
+     */
+    public RollupRule addRollup(RollupRule rule) {
+        if (rule == null) throw new ZTsdbException("rollup 规则不能为空");
+        Lock lock = rw.writeLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            if (rollups.containsKey(rule.id())) throw new ZTsdbException("rollup 已存在: " + rule.id());
+            rollups.put(rule.id(), rule);
+            persistRollups();
+            return rule;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public RollupRule addRollup(String id, String source, String field, TsQuery.Agg agg, long intervalMillis) {
+        return addRollup(new RollupRule(id, source, field, agg, intervalMillis));
+    }
+
+    public RollupRule addRollup(String id, String source, String field, TsQuery.Agg agg, long intervalMillis,
+                                double quantile) {
+        return addRollup(new RollupRule(id, source, RollupRule.defaultTarget(source, intervalMillis), field, agg,
+                intervalMillis, quantile, 0L));
+    }
+
+    public RollupRule addRollup(String id, String source, String target, String field, TsQuery.Agg agg,
+                                long intervalMillis) {
+        return addRollup(new RollupRule(id, source, target, field, agg, intervalMillis, 0.5, 0L));
+    }
+
+    public boolean removeRollup(String id) {
+        Lock lock = rw.writeLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            RollupRule removed = rollups.remove(id);
+            if (removed == null) return false;
+            persistRollups();
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public List<RollupRule> rollupRules() {
+        Lock lock = rw.readLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            return List.copyOf(rollups.values());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public Optional<RollupRule> rollupRule(String id) {
+        Lock lock = rw.readLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            return Optional.ofNullable(rollups.get(id));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** 运行单条 rollup，处理所有右端 &lt;= uptoMillis 且未处理过的完整时间桶；返回写入 target 的点数。 */
+    public int runRollup(String id, long uptoMillis) {
+        Lock lock = rw.writeLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            RollupRule rule = rollups.get(id);
+            if (rule == null) throw new ZTsdbException("rollup 不存在: " + id);
+            int written = runRollupInternal(rule, uptoMillis);
+            persistRollups();
+            return written;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** 运行全部 rollup，返回合计写入点数。 */
+    public int runRollups(long uptoMillis) {
+        Lock lock = rw.writeLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            int total = 0;
+            for (RollupRule rule : rollups.values()) total += runRollupInternal(rule, uptoMillis);
+            persistRollups();
+            return total;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private int runRollupInternal(RollupRule rule, long uptoMillis) {
+        long interval = rule.intervalMillis();
+        long watermark = rule.watermark();
+        long endExclusive = Math.floorDiv(uptoMillis, interval) * interval;
+        if (endExclusive <= watermark) return 0;
+        MeasurementData md = measurements.get(rule.source());
+        if (md == null) {
+            rule.setWatermark(endExclusive);
+            return 0;
+        }
+        FieldType ft = md.schema.fieldType(rule.field());
+        if (ft == null) {
+            rule.setWatermark(endExclusive);
+            return 0;
+        }
+        if (rule.agg() != TsQuery.Agg.COUNT && ft != FieldType.DOUBLE && ft != FieldType.LONG) {
+            throw new ZTsdbException("rollup " + rule.id() + " 聚合需要数值字段: " + rule.field());
+        }
+        Collected collected = collectPoints(md, watermark, endExclusive, null, null, null, null);
+        // bucket -> seriesKey -> (tags, samples 或 count)
+        TreeMap<Long, LinkedHashMap<String, RollupSeries>> buckets = new TreeMap<>();
+        for (RawPoint p : collected.points()) {
+            Object raw = p.field(rule.field());
+            if (raw == null) continue;
+            long bucket = Math.floorDiv(p.timestamp(), interval) * interval;
+            RollupSeries rs = buckets.computeIfAbsent(bucket, b -> new LinkedHashMap<>())
+                    .computeIfAbsent(p.seriesKey(), k -> new RollupSeries(p.tags()));
+            if (rule.agg() == TsQuery.Agg.COUNT) {
+                rs.count++;
+            } else if (raw instanceof Number n) {
+                rs.samples.add(new Sample(p.timestamp(), n.doubleValue()));
+            }
+        }
+        List<WritePoint> writes = new ArrayList<>();
+        for (Map.Entry<Long, LinkedHashMap<String, RollupSeries>> be : buckets.entrySet()) {
+            long bucket = be.getKey();
+            for (Map.Entry<String, RollupSeries> se : be.getValue().entrySet()) {
+                RollupSeries rs = se.getValue();
+                if (rule.agg() == TsQuery.Agg.COUNT) {
+                    writes.add(new WritePoint(rule.target(), bucket, rs.tags, Map.of(rule.field(), rs.count)));
+                } else if (!rs.samples.isEmpty()) {
+                    double value = aggregate(rule.agg(), rule.quantile(), bucket, rs.samples).value();
+                    writes.add(new WritePoint(rule.target(), bucket, rs.tags, Map.of(rule.field(), value)));
+                }
+            }
+        }
+        int written = 0;
+        if (!writes.isEmpty()) {
+            // 先做类型校验与归一化，再先写 WAL 后更新内存（与普通写入顺序一致，保证可恢复）
+            List<TsStorage.Entry> entries = new ArrayList<>(writes.size());
+            List<RawPoint> pointsToApply = new ArrayList<>(writes.size());
+            List<String> targetNames = new ArrayList<>(writes.size());
+            for (WritePoint wp : writes) {
+                String m = wp.measurement();
+                MeasurementData targetMd = measurements.computeIfAbsent(m, MeasurementData::new);
+                Map<String, Object> normalizedFields = new LinkedHashMap<>();
+                for (Map.Entry<String, Object> fe : wp.fields().entrySet()) {
+                    FieldType type = FieldType.infer(fe.getValue());
+                    FieldType known = targetMd.schema.fieldType(fe.getKey());
+                    if (known == null) {
+                        targetMd.schema.registerField(fe.getKey(), type);
+                    } else if (known != type) {
+                        throw new ZTsdbException("rollup 目标字段类型冲突: " + m + "." + fe.getKey());
+                    }
+                    normalizedFields.put(fe.getKey(), type.normalize(fe.getValue()));
+                }
+                RawPoint point = new RawPoint(wp.timestamp(), wp.tags(), normalizedFields);
+                pointsToApply.add(point);
+                targetNames.add(m);
+                entries.add(new TsStorage.Entry(m, point));
+                written++;
+            }
+            if (!storage.inMemory()) {
+                metrics.addWalBytes(storage.appendWal(entries));
+            }
+            for (int i = 0; i < pointsToApply.size(); i++) {
+                applyToMemory(targetNames.get(i), pointsToApply.get(i));
+            }
+            if (!storage.inMemory()) maybeAutoFlush();
+        }
+        rule.setWatermark(endExclusive);
+        return written;
+    }
+
+    private static final class RollupSeries {
+        final Map<String, String> tags;
+        long count;
+        final List<Sample> samples = new ArrayList<>();
+
+        RollupSeries(Map<String, String> tags) {
+            this.tags = tags;
+        }
+    }
+
+    private void loadRollups() {
+        if (storage.inMemory()) return;
+        Path f = storageDir.resolve(ROLLUPS_FILE);
+        if (!Files.exists(f)) return;
+        try {
+            String text = Files.readString(f, StandardCharsets.UTF_8);
+            if (text.isBlank()) return;
+            Map<String, Object> root = Json.parseObject(text);
+            if (root.get("rules") instanceof List<?> list) {
+                for (Object o : list) {
+                    if (!(o instanceof Map<?, ?> rm)) continue;
+                    Map<String, Object> m = castStringMap(rm);
+                    String id = String.valueOf(m.get("id"));
+                    String source = String.valueOf(m.get("source"));
+                    String target = String.valueOf(m.get("target"));
+                    String field = String.valueOf(m.get("field"));
+                    TsQuery.Agg agg = TsQuery.Agg.valueOf(String.valueOf(m.get("agg")));
+                    long interval = ((Number) m.get("interval")).longValue();
+                    double quantile = m.get("quantile") == null ? 0.5 : ((Number) m.get("quantile")).doubleValue();
+                    long watermark = m.get("watermark") == null ? 0L : ((Number) m.get("watermark")).longValue();
+                    RollupRule rule = new RollupRule(id, source, target, field, agg, interval, quantile, watermark);
+                    rollups.put(id, rule);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            throw new ZTsdbException("读取 rollups.json 失败: " + e.getMessage(), e);
+        }
+    }
+
+    private void persistRollups() {
+        if (storage.inMemory()) return;
+        if (rollups.isEmpty() && !Files.exists(storageDir.resolve(ROLLUPS_FILE))) return;
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("version", 1);
+        List<Map<String, Object>> rules = new ArrayList<>();
+        for (RollupRule r : rollups.values()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", r.id());
+            m.put("source", r.source());
+            m.put("target", r.target());
+            m.put("field", r.field());
+            m.put("agg", r.agg().name());
+            m.put("interval", r.intervalMillis());
+            m.put("quantile", r.quantile());
+            m.put("watermark", r.watermark());
+            rules.add(m);
+        }
+        root.put("rules", rules);
+        byte[] bytes = Json.stringify(root).getBytes(StandardCharsets.UTF_8);
+        Path tmp = storageDir.resolve(ROLLUPS_FILE + ".tmp");
+        Path target = storageDir.resolve(ROLLUPS_FILE);
+        try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) ch.write(buf);
+            ch.force(true);
+        } catch (IOException e) {
+            throw new ZTsdbException("写入 rollups.json.tmp 失败: " + e.getMessage(), e);
+        }
+        try {
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicUnsupported) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            throw new ZTsdbException("提交 rollups.json 失败: " + e.getMessage(), e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> castStringMap(Map<?, ?> m) {
+        return (Map<String, Object>) m;
     }
 
     // ------------------------------------------------------------------ metadata
@@ -1117,8 +1853,9 @@ public final class Tsdb implements AutoCloseable {
             ensureOpen();
             MeasurementData md = measurements.get(measurement);
             if (md == null) return Set.of();
-            List<String> keys = new ArrayList<>(md.tagIndex.keySet());
-            Collections.sort(keys);
+            Set<String> keys = new TreeSet<>();
+            keys.addAll(md.tagIndex.keySet());
+            keys.addAll(md.spanningTagValues.keySet());
             return Collections.unmodifiableSet(new LinkedHashSet<>(keys));
         } finally {
             lock.unlock();
@@ -1132,10 +1869,11 @@ public final class Tsdb implements AutoCloseable {
             ensureOpen();
             MeasurementData md = measurements.get(measurement);
             if (md == null || tagKey == null) return Set.of();
+            Set<String> values = new TreeSet<>();
             Map<String, Set<Long>> byValue = md.tagIndex.get(tagKey);
-            if (byValue == null) return Set.of();
-            List<String> values = new ArrayList<>(byValue.keySet());
-            Collections.sort(values);
+            if (byValue != null) values.addAll(byValue.keySet());
+            Set<String> span = md.spanningTagValues.get(tagKey);
+            if (span != null) values.addAll(span);
             return Collections.unmodifiableSet(new LinkedHashSet<>(values));
         } finally {
             lock.unlock();
@@ -1151,14 +1889,15 @@ public final class Tsdb implements AutoCloseable {
             MeasurementData md = measurements.get(measurement);
             if (md == null) return Set.of();
             TreeMap<String, Map<String, String>> byKey = new TreeMap<>();
+            for (SegRef seg : allSegments(md)) {
+                scanSegment(seg, Long.MIN_VALUE, Long.MAX_VALUE, null, p ->
+                        byKey.computeIfAbsent(p.seriesKey(),
+                                k -> Collections.unmodifiableMap(new TreeMap<>(p.tags()))));
+            }
             for (PartitionData pd : md.partitions.values()) {
-                for (SegRef seg : pd.segments) {
-                    for (RawPoint p : seg.points) {
-                        byKey.computeIfAbsent(p.seriesKey(), k -> Collections.unmodifiableMap(new TreeMap<>(p.tags())));
-                    }
-                }
                 for (RawPoint p : pd.memory.values()) {
-                    byKey.computeIfAbsent(p.seriesKey(), k -> Collections.unmodifiableMap(new TreeMap<>(p.tags())));
+                    byKey.computeIfAbsent(p.seriesKey(),
+                            k -> Collections.unmodifiableMap(new TreeMap<>(p.tags())));
                 }
             }
             return Collections.unmodifiableSet(new LinkedHashSet<>(byKey.values()));
@@ -1191,20 +1930,25 @@ public final class Tsdb implements AutoCloseable {
                         if (p.timestamp() < minTs) minTs = p.timestamp();
                         if (p.timestamp() > maxTs) maxTs = p.timestamp();
                     }
-                    for (SegRef seg : pd.segments) {
-                        segments++;
-                        disk += seg.points.size();
-                        points += seg.points.size();
-                        for (RawPoint p : seg.points) {
-                            localSeries.add(p.seriesKey());
-                            if (p.timestamp() < minTs) minTs = p.timestamp();
-                            if (p.timestamp() > maxTs) maxTs = p.timestamp();
-                        }
-                        if (seg.path != null) {
-                            try {
-                                segmentBytes += Files.size(seg.path);
-                            } catch (IOException ignored) {
-                            }
+                }
+                List<SegRef> segs = allSegments(md);
+                for (SegRef seg : segs) {
+                    segments++;
+                    disk += seg.pointCount;
+                    points += seg.pointCount;
+                    if (seg.pointCount > 0) {
+                        if (seg.minTs < minTs) minTs = seg.minTs;
+                        if (seg.maxTs > maxTs) maxTs = seg.maxTs;
+                    }
+                    if (seg.index != null) {
+                        localSeries.addAll(seg.index.seriesKeys());
+                    } else if (seg.eager != null) {
+                        for (RawPoint p : seg.eager) localSeries.add(p.seriesKey());
+                    }
+                    if (!storage.inMemory() && seg.path != null) {
+                        try {
+                            segmentBytes += Files.size(seg.path);
+                        } catch (IOException ignored) {
                         }
                     }
                 }
@@ -1295,6 +2039,8 @@ public final class Tsdb implements AutoCloseable {
             }
         } finally {
             lock.unlock();
+            ScheduledExecutorService m = maintenance;
+            if (m != null) m.shutdownNow();
         }
     }
 }

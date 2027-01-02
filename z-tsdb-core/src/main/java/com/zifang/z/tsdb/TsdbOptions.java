@@ -9,6 +9,8 @@ package com.zifang.z.tsdb;
  *   <li><b>exclusiveLock</b>：是否对数据目录加独占文件锁（默认开启，防止两个实例同时写同一目录）。</li>
  *   <li><b>maxMemoryPoints / maxWalBytes</b>：超过任一阈值（&gt; 0 时生效）自动 flush。</li>
  *   <li><b>retentionMillis</b>：保留期（&lt; 0 表示沿用目录内既有配置；0 表示不清理）。</li>
+ *   <li><b>backgroundCompactionMillis</b>：后台维护周期（&gt; 0 开启，默认 0 关闭）。</li>
+ *   <li><b>blockCacheBlocks</b>：v3 段块 LRU 缓存容量（默认 256 块；0 关闭缓存）。</li>
  * </ul>
  */
 public final class TsdbOptions {
@@ -20,6 +22,8 @@ public final class TsdbOptions {
     private final long maxMemoryPoints;
     private final long maxWalBytes;
     private final long retentionMillis;
+    private final long backgroundCompactionMillis;
+    private final int blockCacheBlocks;
 
     private TsdbOptions(Builder b) {
         this.dir = b.dir;
@@ -30,11 +34,15 @@ public final class TsdbOptions {
         this.maxMemoryPoints = b.maxMemoryPoints;
         this.maxWalBytes = b.maxWalBytes;
         this.retentionMillis = b.retentionMillis;
+        this.backgroundCompactionMillis = b.backgroundCompactionMillis;
+        this.blockCacheBlocks = b.blockCacheBlocks;
         if (!inMemory && dir == null) throw new ZTsdbException("磁盘模式必须指定数据目录");
         if (partitionMillis < 0) throw new ZTsdbException("partitionMillis 不能为负数");
         if (maxMemoryPoints < 0) throw new ZTsdbException("maxMemoryPoints 不能为负数");
         if (maxWalBytes < 0) throw new ZTsdbException("maxWalBytes 不能为负数");
         if (retentionMillis < -1) throw new ZTsdbException("retentionMillis 不能小于 -1");
+        if (backgroundCompactionMillis < 0) throw new ZTsdbException("backgroundCompactionMillis 不能为负数");
+        if (blockCacheBlocks < 0) throw new ZTsdbException("blockCacheBlocks 不能为负数");
     }
 
     public static Builder builder(java.nio.file.Path dir) {
@@ -83,6 +91,14 @@ public final class TsdbOptions {
         return retentionMillis;
     }
 
+    public long backgroundCompactionMillis() {
+        return backgroundCompactionMillis;
+    }
+
+    public int blockCacheBlocks() {
+        return blockCacheBlocks;
+    }
+
     public static final class Builder {
         private java.nio.file.Path dir;
         private boolean inMemory;
@@ -92,6 +108,8 @@ public final class TsdbOptions {
         private long maxMemoryPoints;
         private long maxWalBytes;
         private long retentionMillis = -1;
+        private long backgroundCompactionMillis;
+        private int blockCacheBlocks = 256;
 
         private Builder() {
         }
@@ -123,6 +141,18 @@ public final class TsdbOptions {
 
         public Builder retentionMillis(long retentionMillis) {
             this.retentionMillis = retentionMillis;
+            return this;
+        }
+
+        /** 后台维护线程周期（毫秒）：周期执行 flush 脏内存 + retention 清理；0 表示关闭（默认）。 */
+        public Builder backgroundCompactionMillis(long millis) {
+            this.backgroundCompactionMillis = millis;
+            return this;
+        }
+
+        /** 段块 LRU 缓存容量（块数，默认 256；0 表示不缓存，每次扫描重新读盘）。 */
+        public Builder blockCacheBlocks(int blocks) {
+            this.blockCacheBlocks = blocks;
             return this;
         }
 

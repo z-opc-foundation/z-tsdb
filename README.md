@@ -1,129 +1,159 @@
 # z-tsdb
 
-自研 Java 17 嵌入式时序数据库，零运行时第三方依赖，面向进程内指标/监控/传感器等时间序列数据。
+自研 Java 17 嵌入式/轻量服务化时序数据库，零运行时第三方依赖，面向进程内指标、监控、日志、传感器等时间序列数据。
 
 ## 特性
 
 - **数据模型**：measurement + 毫秒时间戳 + 字符串标签（tags）+ 强类型字段（DOUBLE / LONG / STRING / BOOLEAN，字段类型首次写入自动登记，冲突报错）。
-- **去重语义（last-write-wins）**：同一 measurement 下 `(标签集合, 时间戳)` 唯一标识一个点，后写入覆盖先写入；内存、批内、flush、WAL 重放、重开后查询都按同一语义去重（`points_deduped_total` 计数）。
-- **时间分区与标签索引**：默认按小时分区（可配 `partitionMillis`，持久化在 manifest 中，重开不一致直接报错），按 `tagKey=value -> 分区集合` 维护内存标签倒排索引，等值匹配器先裁剪分区。
-- **崩溃一致持久化（manifest + WAL + 段）**：
-  - `manifest.zts` 是唯一提交点：记录生效段清单、WAL 已覆盖偏移 `walOffset`、`partitionMillis`、`retentionMillis`、下一段序号，CRC32 保护、临时文件 + 原子改名。
-  - `wal.log` 帧格式 `[magic][len][crc32][payload]`，每批写入先写 WAL 再更新内存；打开时从 manifest 的 `walOffset` 起重放并截断半截/损坏尾帧。
-  - 提交顺序：写新段 → 提交 manifest（`walOffset = 当前 WAL 大小`）→ 删除旧段 → 截断 WAL → 提交 manifest（`walOffset = 0`）。任意一步崩溃都不会丢数据、不会把已删数据复活、不会重复加载。
-  - 打开时自动清理崩溃残留（不在 manifest 清单里的 `seg-*.zts` 孤儿段与 `*.tmp`）；清单内段缺失/损坏或出现无法识别的 `.zts` 文件直接报错（fail-fast）。
-  - 数据目录独占文件锁 `LOCK`（默认开启，可用 `TsdbOptions.exclusiveLock(false)` 关闭）；`close()` 释放。
-- **列式压缩段（格式 v2，兼容读取 v1）**：`segments/seg-*.zts`，文件整体 CRC32 + 原子写入。编码：时间戳 delta-of-delta zigzag varint；标签字典 + varint 索引；字段 presence 位图；**DOUBLE 用 Gorilla 按位异或位流**（控制位 + 首/尾零窗口复用，MSB-first 位打包）；LONG 差值 varint；STRING 字典；BOOLEAN 位打包。
-- **压缩/落盘与自动 flush**：`flush()`（`compact()` 同义）合并内存点与旧段、去重生成新段并提交；`close()` 自动 flush；`TsdbOptions` 可配 `maxMemoryPoints` / `maxWalBytes`，任一阈值触发自动 flush（`auto_flushes_total`）。
-- **原始点查询**：
-  - `queryRaw(measurement, from, to, tagFilters)`（兼容旧 API），闭开区间 `[from, to)`，按时间升序、已去重。
-  - `RawQuery` 构建器：`where(TagMatcher...)`、`filter(FieldMatcher...)`、`wherePoint(predicate)`、`order(DESC)`、`offset` / `limit`。
-  - 便捷重载 `queryRaw(measurement, from, to, tagFilters, predicate)`；`count(...)`、`latest(...)` 走独立扫描路径（不排序）。
-- **标签匹配器 `TagMatcher`**：`=`、`!=`、`=~`（全串正则）、`!~`、`in`、`exists`、`notExists`；`!=` / `!~` 对缺失标签同样成立。
-- **字段谓词 `FieldMatcher`**：`EQ / NEQ / GT / GTE / LT / LTE / EXISTS`，在聚合/原始查询前过滤点（数值比较走 double）。
-- **降采样/聚合查询**：`TsQuery` + `query()`，支持 `groupBy` 标签（缺失标签归入 `""` 分组）、时间桶 `interval`、时间对齐偏移 `timeOffset`、聚合 `AVG / SUM / MIN / MAX / COUNT / FIRST / LAST / RANGE / MEDIAN / STDDEV / QUANTILE(quantile(p)) / INCREASE / RATE / DERIVATIVE`、`skip` + `limit`。
-- **空桶填充 `Fill`**：`NONE`（默认）/ `ZERO` / `PREVIOUS` / `LINEAR` / `NULL`（需要有限 `[from, to)` 与 `interval`，空桶 `Bucket.isNull()` 为 true、value 为 NaN）。
-- **元数据与统计**：`tagKeys(measurement)`、`tagValues(measurement, tagKey)`、`series(measurement)`、`seriesCount(measurement)`、`stats()` 返回 `TsdbStats`（点数/序列数/分区数/段数/段字节/WAL 字节/时间范围）。
-- **删除与保留**：`deleteRange(measurement, from, to)`、`deleteBefore(cutoff)`、`deleteSeries(measurement, exactTags)`、`deleteMeasurement(measurement)`、`setRetention(millis)` + `applyRetention(nowMillis)`；删除会重写受影响分区并提交 manifest + 清空 WAL，重开不复活；retention 持久化在 manifest。
-- **并发**：读写锁（读查询并发，写/删/flush/close 串行持有写锁）。
-- **自带观测 `TsMetrics`**：写入次数/批次数/写入点数、查询次数、错误数、慢操作环形缓存（默认阈值 50ms，可调）、flush / auto-flush 次数与耗时、删除点数、去重点数、WAL 字节、manifest 提交次数、查询扫描/返回点数；`tsdb.metricsSnapshot()` 额外暴露 measurements/partitions/segments/memory_points/disk_points/points/segment_bytes/retention_millis/in_memory/wal_file_bytes；`tsdb.prometheusMetrics()` 输出 `ztsdb_*` 指标。
-- **打开选项 `TsdbOptions`**：`partitionMillis`、`sync`（fsync）、`exclusiveLock`、`maxMemoryPoints`、`maxWalBytes`、`retentionMillis`。
+- **去重语义（last-write-wins）**：同一 measurement 下 `(标签集合, 时间戳)` 唯一标识一个点，后写入覆盖先写入；内存、批内、flush、WAL 重放、跨分区段合并、重开后查询都按同一语义去重（`points_deduped_total` 计数）。
+- **时间分区与分片内标签索引**：默认按小时分区（可配 `partitionMillis`，持久化在 manifest 中），按 `tagKey=value -> 分区集合` 维护内存标签倒排索引；等值匹配器先裁剪分区，段级标签字典（`SegmentCodec.Index.tagDictionary`）再在段粒度安全排除整段（`!=`/`!~`/`notExists` 保守不裁剪）。
+- **列式块段（格式 v3，兼容读 v1/v2）**：
+  - 段文件 = 头部 + 每 256 点一个独立列式编码块 + 段级索引 + 16 字节尾部（索引偏移/长度/CRC）。
+  - 编码沿用 v1/v2：时间戳 delta-of-delta zigzag varint、标签字典 + varint 索引、字段 presence 位图、DOUBLE Gorilla 位流、LONG 差值 varint、STRING 字典、BOOLEAN 位图；每块独立 CRC32。
+  - **段懒加载 + 块级 min/max 时间索引**：打开只读段索引，不加载数据块；查询先按段级时间范围/标签字典/全文 token 字典裁剪整段，再按块 min/max 时间与块内 token 集合跳过无关块，只加载命中的块（LRU 缓存，容量 `blockCacheBlocks`，默认 256 块，0 关闭）。
+  - **段级全文倒排**：字符串字段分词（ASCII 整词小写；CJK 单字 + 相邻 bigram）写入块级 `textTokens` 与段级 `textDictionary`；`FullTextMatcher` 采用 AND 词元语义，支持 `RawQuery.match` / `TsQuery.match` / `Tsdb.search` / SQL `MATCH(field,'词')`。
+- **崩溃一致持久化（manifest v2 + WAL + 段）**：
+  - `manifest.zts` 是唯一提交点：记录 `partitionMillis`、`retentionMillis`、`nextSegmentSeq`、`walOffset` 与生效段清单（文件名/measurement/partitionStart/minTs/maxTs/点数/**seq/spanning**），CRC32 保护、临时文件 + 原子改名；兼容读取 v1 manifest（旧 6 字段自动迁移，下次提交写 v2）。
+  - `wal.log` 帧格式 `[magic][len][crc32][payload]`，每批写入先写 WAL 再更新内存；打开时从 `walOffset` 重放并截断半截/损坏尾帧。
+  - 提交顺序：写新段 → manifest(`walOffset=N`) → 删旧段 → 截断 WAL → manifest(`walOffset=0`)；打开时清理孤儿段/临时文件，清单内段缺失或损坏直接报错；数据目录独占文件锁 `LOCK`（默认开启）。
+- **跨分区段合并（spanning segment）**：`compactRange(measurement, from, to)` 把与范围相交的普通分区段与已有跨分区段合并为一个 `spanning=true` 的新段（段清单记录 `spanning`，加载时挂到 measurement 级 `spanningSegments`，不参与按分区标签索引，只用段级字典裁剪）；与普通分区段共存时按段 `seq` 从旧到新 + 内存最新做 LWW 合并；对存在跨分区段的 measurement 做删除会按全测量合并去重后重写，保证旧值不会因新段序号更大而复活。
+- **后台维护线程**：`TsdbOptions.backgroundCompactionMillis(>0)` 开启单线程 daemon 定时任务：按 `retentionMillis` 清理过期点并把内存点落盘（`background_compactions_total` / `background_compaction_time_ms`）；`close()` 自动停止。
+- **SQL 查询子集**：`db.querySql(sql)` / `SqlResult`（列 + 行）：
+  - `SELECT * | 列 [AS 别名] | 聚合(...) [AS 别名] FROM measurement`
+  - `WHERE` 支持 `AND/OR/NOT`、`= != <> < <= > >=`、`=~`/`!~`（全串正则）、`IN`、`BETWEEN`、`IS [NOT] NULL`、`MATCH(field,'查询')`，值为数字、字符串、时间字面量（ISO-8601 / `yyyy-MM-dd`）与 `now() - 5m`。
+  - `GROUP BY time(1m)[, tag...] | tag...`、`ORDER BY 列 [ASC|DESC]`、`LIMIT n [OFFSET m]`。
+  - 聚合函数：`count(*)` / `count(f)` / `sum` / `avg` / `min` / `max` / `first` / `last` / `range` / `stddev` / `median` / `quantile(f, q)` / `increase` / `rate` / `derivative`；聚合查询允许选择 GROUP BY 中的标签列；时间桶聚合自动在结果首列输出 `time`。
+  - WHERE 中顶层的 `time` 比较、标签等值/IN/正则与 `MATCH` 会被下推为时间范围、`TagMatcher`、`FullTextMatcher` 以复用分区/段/块裁剪，再对点执行完整谓词。
+- **HTTP 服务**：`TsdbHttpServer`（JDK 内置 `com.sun.net.httpserver`，零依赖，默认绑定 `127.0.0.1`，支持端口 0 随机端口）：
+  - `GET /health`、`GET /stats`、`GET /metrics`（Prometheus 文本）、`GET /api/v1/measurements`
+  - `POST /api/v1/write`（单点 / `{"measurement","points":[...]}` / 数组，时间戳支持毫秒数字或 ISO-8601 字符串）
+  - `POST /api/v1/query_raw`（from/to/tags/where/match/order/limit/offset）
+  - `POST /api/v1/query`（聚合：measurement/field/agg/from/to/interval/timeOffset/quantile/groupBy/fill/tags/match/limit/offset）
+  - `POST /api/v1/sql`（JSON `{"sql":"..."}` 或请求体直接为 SQL 文本）
+- **多节点集群 / 分片复制（`com.zifang.z.tsdb.cluster`）**：
+  - `ClusterConfig`：静态成员 URL 列表 + `replicationFactor`（默认 2）+ 请求超时。
+  - `ClusterNode`：按 measurement 做 rendezvous（SHA-256 打分）哈希选主及 N 个副本；写操作同步复制到全部 owner（本地直写，远端 HTTP `/api/v1/write`），任一副本失败抛 `ZTsdbException`；读操作按 owner 顺序尝试，失败自动回退下一个副本；支持 `queryRaw`、`search`、`writeBatch`（按 measurement 分组路由）、`health()`、`stopHttp()`。
+  - 能力边界：无共识/选主、无自动成员发现与重新分片、无 hinted handoff；写失败可能已部分落盘，需上层重试；集群读只覆盖原始点与全文检索（跨分片聚合/SQL 未做自动 scatter-gather）。
+- **持久化降采样 rollup**：`addRollup(...)` / `removeRollup(id)` / `rollupRules()` / `runRollup(id, uptoMillis)` / `runRollups(uptoMillis)`；规则（源 measurement、目标 measurement、字段、聚合、桶间隔、分位点、`watermark`）原子持久化到数据目录 `rollups.json`；`runRollup` 只处理右端 `<= uptoMillis` 的完整桶且按 `watermark` 增量推进，产出与普通写入一样先写 WAL 再进内存（目标 measurement 按同标签序列、时间戳=桶起点写入，COUNT 写 LONG，其余写 DOUBLE）。
+- **降采样/聚合查询 `TsQuery`**：`groupBy` 标签、时间桶 `interval`、对齐偏移 `timeOffset`、`AVG / SUM / MIN / MAX / COUNT / FIRST / LAST / RANGE / MEDIAN / STDDEV / QUANTILE / INCREASE / RATE / DERIVATIVE`、`skip` + `limit`、`fill`（`NONE / ZERO / PREVIOUS / LINEAR / NULL`）。
+- **删除与保留**：`deleteRange`、`deleteBefore`、`deleteSeries`、`deleteMeasurement`、`setRetention` + `applyRetention`；删除重写受影响分区/跨分区段并走同一提交协议（manifest + 截断 WAL），重开不复活。
+- **并发**：读写锁（读查询并发；写/删/flush/compact/close 持有写锁）；块缓存独立同步。
+- **观测 `TsMetrics`**：在 v2 指标基础上新增 `segment_blocks_loaded_total`、`segment_blocks_skipped_total`、`segments_pruned_total`、`background_compactions_total`、`background_compaction_time_ms`；`metricsSnapshot()` 额外暴露 `block_cache_blocks` / `block_cache_capacity`；`stats()` 不加载数据块（用段索引统计点数/序列数/时间范围）。
+- **打开选项 `TsdbOptions`**：`partitionMillis`、`sync`、`exclusiveLock`、`maxMemoryPoints`、`maxWalBytes`、`retentionMillis`、`backgroundCompactionMillis`、`blockCacheBlocks`。
 
 ## 快速开始
 
 ```java
-try (Tsdb db = Tsdb.open(Path.of("/data/tsdb"), 3600_000L)) {
+try (Tsdb db = Tsdb.open(TsdbOptions.builder(Path.of("/data/tsdb"))
+        .partitionMillis(3600_000L)
+        .backgroundCompactionMillis(60_000)
+        .blockCacheBlocks(256)
+        .build())) {
     db.write("http_latency", 1766000000000L,
             Map.of("host", "web-1", "env", "prod"),
-            Map.of("latency", 12.5, "status", 200L, "ok", true));
+            Map.of("latency", 12.5, "status", 200L, "ok", true, "msg", "GET /api ok"));
 
-    // 原始查询：[from, to)，带标签匹配器 + 字段谓词 + 降序分页
+    // 原始查询 + 全文检索
     List<RawPoint> slow = db.queryRaw(RawQuery.builder("http_latency")
             .range(0, Long.MAX_VALUE)
-            .where(TagMatcher.regex("host", "web-.*"), TagMatcher.neq("env", "dev"))
+            .where(TagMatcher.regex("host", "web-.*"))
             .filter(FieldMatcher.gt("latency", 10.0))
+            .match("msg", "GET api")
             .descending().limit(100).build());
+    List<RawPoint> hits = db.search("http_latency", "msg", "api");
+
+    // SQL
+    SqlResult sql = db.querySql("SELECT host, avg(latency) AS p50 FROM http_latency "
+            + "WHERE time >= now() - 1h AND env = 'prod' GROUP BY time(5m), host ORDER BY time DESC LIMIT 20");
 
     // 5 分钟 p95，按 host 分组，空桶线性填充
     TsResult result = db.query(TsQuery.builder("http_latency")
-            .range(startMillis, endMillis)
-            .field("latency")
-            .tag("env", "prod")
-            .groupBy("host")
-            .interval(5 * 60_000L)
-            .quantile(0.95)
-            .fill(Fill.LINEAR));
-    for (TsResult.Series s : result.series()) {
-        for (TsResult.Bucket b : s.buckets()) {
-            if (!b.isNull()) {
-                System.out.println(s.tags() + " " + b.timestamp() + " -> " + b.value() + " (n=" + b.count() + ")");
-            }
-        }
-    }
+            .range(0, Long.MAX_VALUE).field("latency").groupBy("host")
+            .interval(5 * 60_000L).quantile(0.95).fill(Fill.LINEAR));
 
-    // 计数器每秒速率（自动处理归零重置）
-    TsResult rate = db.query(TsQuery.builder("http_latency")
-            .range(0, Long.MAX_VALUE).field("requests").interval(60_000).agg(TsQuery.Agg.RATE));
+    // 跨分区段合并
+    int merged = db.compactRange("http_latency", 0, Long.MAX_VALUE);
 
-    db.flush();              // 生成列式段文件并提交 manifest、清空 WAL
+    // 持久化 rollup：每分钟 avg 落到 http_latency_rollup_60000ms
+    db.addRollup("latency_1m", "http_latency", "latency", TsQuery.Agg.AVG, 60_000);
+    int produced = db.runRollups(System.currentTimeMillis());
 }
 ```
 
 内存库：`Tsdb.inMemory()` / `Tsdb.inMemory(partitionMillis)`。
 
-### 打开选项与自动 flush
+### HTTP 服务与集群
 
 ```java
-try (Tsdb db = Tsdb.open(TsdbOptions.builder(Path.of("/data/tsdb"))
-        .partitionMillis(3600_000L)
-        .sync(true)                 // WAL / 段 / manifest 每次 fsync
-        .exclusiveLock(true)        // 默认开启，防止两个实例写同一目录
-        .maxMemoryPoints(50_000)    // 内存点数阈值，触发自动 flush
-        .maxWalBytes(8 * 1024 * 1024)
-        .retentionMillis(7 * 24 * 3600_000L)
-        .build())) {
-    // ...
-}
+Tsdb db = Tsdb.open(Path.of("/data/node0"));
+TsdbHttpServer http = TsdbHttpServer.start(db, 8080);   // 也可 new TsdbHttpServer(db, "0.0.0.0", 8080).start()
+
+// 3 节点静态集群（每个节点各自打开自己的 db 与 HTTP 服务）
+ClusterConfig cfg = ClusterConfig.builder()
+        .members("http://10.0.0.1:8080", "http://10.0.0.2:8080", "http://10.0.0.3:8080")
+        .replicationFactor(2)
+        .requestTimeoutMillis(2000)
+        .build();
+ClusterNode node = new ClusterNode(db, http, cfg, "http://10.0.0.1:8080");
+node.write("cpu", 1766000000000L, Map.of("host", "a"), Map.of("value", 1.5)); // 同步复制到 2 个 owner
+List<RawPoint> pts = node.queryRaw("cpu", 0, Long.MAX_VALUE);                 // owner 失败自动读回退
+```
+
+HTTP 示例：
+
+```bash
+curl -s localhost:8080/health
+curl -s -X POST localhost:8080/api/v1/write -d '{"measurement":"cpu","timestamp":1000,"tags":{"host":"a"},"fields":{"v":1.5}}'
+curl -s -X POST localhost:8080/api/v1/query_raw -d '{"measurement":"cpu","from":0,"to":9999}'
+curl -s -X POST localhost:8080/api/v1/sql -d '{"sql":"SELECT host, avg(v) AS avg_v FROM cpu GROUP BY time(1m), host"}'
+curl -s localhost:8080/metrics
 ```
 
 ### 观测
 
 ```java
 db.metrics().setSlowThresholdMillis(20);
-Map<String, Object> snap = db.metricsSnapshot();
+Map<String, Object> snap = db.metricsSnapshot();  // 含 segment_blocks_loaded_total / segments_pruned_total / background_compactions_total ...
 String prom = db.prometheusMetrics();
-List<Map<String, Object>> slow = db.metrics().slowOpRows();
 TsdbStats stats = db.stats();
 ```
+
+## 升级说明（2.0.0 → 3.0.0）
+
+- 段格式升级为 v3（分块 + 段级索引：块 min/max 时间、块 CRC、块/段全文 token、标签字典、序列键），仍可读 v1/v2 段；旧段在首次被重写（flush/删除合并）时升级为 v3。
+- manifest 升级为 v2（段元数据新增 `seq` 与 `spanning`），仍可读 v1 manifest；v1 manifest 在下次提交时写为 v2。
+- 新增公开类：`FullTextMatcher`、`TextTokenizer`（包内）、`SqlResult`、`Json`、`TsdbHttpServer`、`RollupRule`，以及 `com.zifang.z.tsdb.cluster` 下的 `ClusterConfig` / `ClusterClient` / `ClusterNode`；`SegmentCodec.Index`/`BlockMeta` 新增公开记录类型与 `tryReadIndex`/`readBlock`（包内）。原有公开 API 保持兼容。
+- `Tsdb.stats()` 不再为统计序列数加载全部数据块（v3 段索引包含序列键集合）。
 
 ## 写入与一致性
 
 - `write(...)` 相当于单点 `writeBatch`。`writeBatch` 先整批校验（字段类型冲突、空标签、空字段等）→ 写 WAL → 更新内存，校验失败不留半批数据。
-- 同一 `(标签集合, 时间戳)` 的重复写入按 **last-write-wins** 覆盖：内存用 `LinkedHashMap` 按 `(序列键, 时间戳)` 去重，查询合并段与内存时内存后写覆盖段内旧值，flush 合并时同样去重。
-- 显式 `flush()` 将每个分区的内存点与旧段合并为新的列式段并提交 manifest；`close()` 自动调用。
-- 清理类操作（删除范围/序列/measurement、过期保留）会重写受影响分区并走同一套提交协议，保证 WAL 中不会残留已删除数据。
-- 崩溃窗口覆盖（见 `_doc/001_arch/01-storage-format.md`）：段已写但 manifest 未提交 → 新段成为孤儿被清理，旧 manifest + 完整 WAL 重放；manifest 已提交但 WAL 未截断 → manifest 的 `walOffset` 跳过已覆盖字节；WAL 已截断但 manifest 未复位 → 打开时发现 WAL 大小小于 `walOffset`，自动复位为 0。
-
-## 升级说明（1.0.0 → 2.0.0）
-
-- 段格式升级为 v2（增加 min/max 头，DOUBLE 改为 Gorilla 位流），仍可读取 v1 段。
-- 新增 `manifest.zts`、`LOCK` 文件；旧目录（无 manifest）首次打开会自动扫描旧段 + 重放 WAL 并补写 manifest，之后按新协议运行。
-- `SegmentCodec.Decoded` 新增 `minTimestamp()/maxTimestamp()`；新增若干类与方法（见上），原有公开 API 保持兼容。
+- 同一 `(标签集合, 时间戳)` 的重复写入按 last-write-wins 覆盖：段按 `seq` 从旧到新扫描、内存最后覆盖；跨分区段与普通分区段共存时同样按 `seq` 定序。
+- 清理类操作（删除范围/序列/measurement、过期保留）会重写受影响分区并走同一提交协议；存在跨分区段的 measurement 发生删除时整测量合并去重后重写为单个跨分区段。
+- 崩溃窗口覆盖（见 `_doc/001_arch/01-storage-format.md`）：写新段未提交 manifest → 孤儿清理；manifest 已提交但 WAL 未截断 → `walOffset` 跳过；WAL 已截断但 manifest 未复位 → 自动复位为 0。
 
 ## 目录结构
 
 ```
 <dir>/
   LOCK               独占文件锁
-  manifest.zts       提交点：生效段清单 + walOffset + partitionMillis + retention + 下一段序号
-  wal.log            WAL 帧（flush / 提交后清空）
+  manifest.zts       提交点：v2 段清单（含 seq/spanning）+ walOffset + partitionMillis + retention + nextSegmentSeq
+  rollups.json       持久化降采样规则与 watermark（原子替换）
+  wal.log            WAL 帧（提交后清空）
   segments/
-    seg-*.zts        列式压缩段文件
+    seg-*.zts        v3 列式块段（兼容读 v1/v2）
 ```
 
 ## 边界
 
-当前不包含：SQL 查询语言、HTTP/远程协议、多节点集群/分片复制、复杂文本索引、持续后台 compaction 线程、跨分区段合并、标签倒排到段级的二级索引；聚合与原始查询基于内存扫描（分区裁剪 + 段内顺序扫描），适合单机嵌入式场景。
+仍不包含（有意保持轻量）：
+
+- 集群：无共识/选主/自动故障转移，静态成员配置，写要求全部副本成功，成员变更需人工同步，无自动重新分片与 hinted handoff；跨分片聚合/SQL 未做自动 scatter-gather（集群读为按 measurement 路由的原始点/全文检索）。
+- HTTP：无鉴权/TLS/限流，面向内网或本机；`com.sun.net.httpserver` 适合轻量场景。
+- SQL：子集语法，不支持 JOIN、子查询、HAVING、多 measurement、自定义函数；聚合仅数值字段（`count` 可统计任意字段）；`GROUP BY` 不含标签时结果不自动附带分组标签列。
+- 文本索引：分词为 ASCII 整词 + CJK 单字/相邻 bigram，不是完整中文分词器；`MATCH` 为字段级 AND 语义，不支持短语/模糊/排序打分。
+- 持久化 rollup：按 watermark 手动/由调用方定时触发（后台维护线程仅做 retention 与 flush，不自动跑 rollup）；规则仅支持单源字段聚合到同标签序列；`uptoMillis` 之前的完整桶一旦推进不会回算，迟到数据需手工重置规则。
+- 段级标签索引是段内标签值字典（用于整段排除），不是逐标签倒排求交。
 
 ## 构建与测试
 
@@ -131,15 +161,13 @@ TsdbStats stats = db.stats();
 mvn -o test
 ```
 
-要求 JDK 17+（测试依赖 JUnit Jupiter 5.9.3，仅测试范围使用）。
+要求 JDK 17+（测试依赖 JUnit Jupiter 5.9.3，仅测试范围使用；主代码零运行时依赖）。
 
 ## 文档目录
 
-本项目文档统一收口在 `_doc/` 下（lead 002 规范八类固定编号表，桶按需存在）:
-
-- [`_doc/001_arch/`](_doc/001_arch/) — 架构、接口、DB schema、协议、路线图
-  - [`00-overview.md`](_doc/001_arch/00-overview.md) — 总体设计（架构切分、读写路径、并发与边界）
-  - [`01-storage-format.md`](_doc/001_arch/01-storage-format.md) — 磁盘格式规范（manifest / WAL / 列式段 / 崩溃恢复时序）
+- [`_doc/001_arch/`](_doc/001_arch/) — 架构、磁盘格式
+  - [`00-overview.md`](_doc/001_arch/00-overview.md)
+  - [`01-storage-format.md`](_doc/001_arch/01-storage-format.md)
 
 ---
 

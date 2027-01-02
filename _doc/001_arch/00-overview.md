@@ -1,72 +1,110 @@
 # 00 · 总体设计
 
-> 口径截至 2027-01-02 `main`（v2.0.0）。README 的「特性 / 快速开始 / 写入与一致性 / 边界」是逐条细节的权威位置；磁盘格式细节与崩溃恢复时序见 [`01-storage-format.md`](01-storage-format.md)。
+> 口径截至 2027-01-02 `main`（v3.0.0）。README 的「特性 / 快速开始 / 边界」是逐条细节的权威位置；磁盘格式细节与崩溃恢复时序见 [`01-storage-format.md`](01-storage-format.md)。
 
 ## 1. 这仓解决什么问题
 
-自研 Java 17 嵌入式时序数据库，零运行时第三方依赖，面向进程内指标 / 监控 / 传感器等时间序列数据。
+自研 Java 17 时序数据库，零运行时第三方依赖：既可嵌入式进程内使用，也可通过内置 HTTP 服务与轻量静态集群对外提供服务；覆盖指标/监控/日志/传感器等时间序列的写入、SQL 与聚合查询、全文检索、跨分区段合并、持久化降采样与保留清理。
 
 ## 2. 分层与依赖方向
 
 ```
 com.zifang.z.tsdb
-├── Tsdb               对外入口：生命周期、读写路径、查询/聚合、删除/保留、统计、锁
-├── TsdbOptions        打开选项（partitionMillis / sync / exclusiveLock / 自动 flush 阈值 / retention）
-├── RawQuery / TsQuery 查询构建器（原始点 / 降采样聚合）
-├── TagMatcher / FieldMatcher / Fill
+├── Tsdb                  对外入口：生命周期、读写、SQL/聚合/原始查询、删除/保留、compactRange、rollup、锁
+├── TsdbOptions           打开选项（分区 / sync / 锁 / 自动 flush / retention / 后台维护 / 块缓存容量）
+├── RawQuery / TsQuery    查询构建器（原始点 / 聚合；均支持标签、字段谓词与全文 match）
+├── TagMatcher / FieldMatcher / FullTextMatcher / Fill
+├── TextTokenizer         （包内）ASCII 整词 + CJK 单字/bigram 分词
+├── SqlEngine / SqlResult （包内引擎 + 公开结果）SQL 子集解析与执行
+├── Json                  零依赖 JSON 编解码（HTTP/集群/rollups 配置共用）
+├── TsdbHttpServer        JDK 内置 HttpServer 的 HTTP API
+├── RollupRule            持久化降采样规则（rollups.json）
 ├── TsResult / TsdbStats / RawPoint / WritePoint / MeasurementSchema / FieldType
-├── TsMetrics          内置观测
-├── TsStorage          （包内）持久化：manifest / WAL / 段文件 / 文件锁
-└── SegmentCodec       列式段编解码（v2 编码，兼容读 v1）
+├── TsMetrics             内置观测
+├── TsStorage             （包内）持久化：manifest v2 / WAL / 段文件 / 文件锁
+└── SegmentCodec          v3 列式块段编解码（兼容读 v1/v2），tryReadIndex/readBlock 支持懒加载
+
+com.zifang.z.tsdb.cluster
+├── ClusterConfig         静态成员 + replicationFactor + 超时
+├── ClusterClient         java.net.http 节点间调用
+└── ClusterNode           rendezvous 分片、同步复制、读副本回退、health/stopHttp
 ```
 
-依赖单向：`Tsdb → TsStorage → SegmentCodec`；数据模型与查询构建器不依赖存储。
+依赖单向：`Tsdb → TsStorage → SegmentCodec`；`SqlEngine → Tsdb`（复用裁剪与聚合）；`TsdbHttpServer → Tsdb`；`ClusterNode → Tsdb + TsdbHttpServer + ClusterClient`。
 
 ## 3. 内存模型
 
 - `measurements: Map<measurement, MeasurementData>`
   - `schema: MeasurementSchema`（字段类型首次写入登记，冲突报错）
   - `partitions: TreeMap<partitionStart, PartitionData>`，`partitionStart = floorDiv(ts, partitionMillis) * partitionMillis`
-    - `memory: LinkedHashMap<(seriesKey, ts), RawPoint>` —— 内存点，天然按 `(序列, 时间戳)` 去重（last-write-wins）
-    - `segments: List<SegRef>` —— 不可变段引用（path + 解码后的点列表 + min/max ts），每个分区正常情况 1 个段
-    - `dirty: boolean` —— 删除/重写了段内容但尚未落盘
-  - `tagIndex: tagKey -> tagValue -> Set<partitionStart>` —— 只用于等值匹配器的分区裁剪
-- `SeriesKey`：按标签键排序拼接的规范化字符串，与标签插入顺序无关。
+    - `memory: LinkedHashMap<(seriesKey, ts), RawPoint>` —— 内存点，按 `(序列, 时间戳)` 去重（LWW）
+    - `segments: List<SegRef>` —— 普通分区段引用
+    - `dirty: boolean`
+  - `spanningSegments: List<SegRef>` —— `compactRange` 产生的跨分区段（不挂分区）
+  - `tagIndex: tagKey -> tagValue -> Set<partitionStart>` —— 等值匹配器的分区裁剪；`spanningTagValues` 记录跨分区段标签值供 `tagKeys/tagValues`
+- `SegRef`：`path / seq / spanning / partitionStart / SegmentCodec.Index index / List<RawPoint> eager / minTs / maxTs / pointCount`。v3 段打开时只读索引（`index != null`，懒加载）；旧 v1/v2 段或旧目录段一次性完整解码（`eager != null`）。
+- `BlockCache`：`(path, blockIndex) -> List<RawPoint>` 的同步 LRU（`LinkedHashMap` access-order），容量 `blockCacheBlocks`（默认 256，0 关闭）。
+- **LWW 定序**：跨段按 `seq` 升序扫描（旧→新），内存点最后覆盖；同一 `(seriesKey, timestamp)` 在结果 Map 中只保留最新值。
 
 ## 4. 写入路径
 
-1. `write / writeBatch` 取写锁（`ReentrantReadWriteLock` 写锁，独占）。
+1. `write / writeBatch` 取写锁。
 2. 整批校验并归一化字段类型（批内 + 已有 schema 双重检查），任何错误整批失败。
 3. `TsStorage.appendWal`：一帧 `[magic][len][crc32][payload]`，`sync=true` 时 fsync。
 4. 写入内存分区（同 `(序列, ts)` 覆盖旧值，`points_deduped_total++`）并更新标签索引。
 5. 超过 `maxMemoryPoints` 或 `maxWalBytes` 时自动 `flushInternal`（`auto_flushes_total++`）。
+6. 后台维护线程（配置 `backgroundCompactionMillis > 0`）周期执行：retention 清理 + 内存/脏分区 flush。
 
-## 5. 查询路径
+## 5. 查询路径（索引裁剪与懒加载）
 
-- 读锁可并发。先按等值 `TagMatcher` 查 `tagIndex` 裁剪候选分区；无等值匹配器则全扫。
-- `collectPoints`：遍历候选分区的段（顺序扫描）与内存点，逐点做时间范围 + 标签匹配器 + 字段谓词 + 自定义谓词过滤；用 `LinkedHashMap<(seriesKey, ts), RawPoint>` 合并去重（内存晚于段，覆盖旧值），最后按时间戳排序。
-- 原始查询 `RawQuery` 再做排序方向 / offset / limit；`count`、`latest` 有独立扫描路径（不排序）。
-- 聚合 `TsQuery`：按 `groupBy` 标签分组（缺失标签记为 `""`），按 `interval`（可加 `timeOffset` 对齐偏移）分桶；每桶按 `Agg` 计算；`Fill` 非 `NONE` 时枚举 `[from, to)` 的全部桶并填充空桶；最后 `skip` / `limit`。
-- 支持聚合：`AVG / SUM / MIN / MAX / COUNT / FIRST / LAST / RANGE / MEDIAN / STDDEV / QUANTILE / INCREASE / RATE / DERIVATIVE`。`INCREASE / RATE` 把「当前值 < 前值」视为计数器归零重置。
+1. 等值 `TagMatcher` 先查 `tagIndex` 得到候选分区集合（无等值匹配器则全扫；候选为空短路返回）。
+2. 对每个段（普通分区段 + 跨分区段混合，按 `seq` 升序）：
+   - **段级裁剪**：段 `[minTs, maxTs]` 与查询范围不相交跳过；`TagMatcher.mayMatchDictionary(段标签字典)` 可安全排除整段（EQ/IN/REGEX/EXISTS 依据缺失直接排除；NEQ/NOT_REGEX/NOT_EXISTS 保守返回可匹配）；`FullTextMatcher` 词元必须全部出现在段级 `textDictionary[field]`，否则整段排除（`segments_pruned_total++`）。
+   - **块级裁剪（v3 懒加载）**：按块 `[minTs, maxTs]` 与查询范围跳过无关块；全文匹配再按块 `textTokens[field]` 跳过不含全部词元的块（`segment_blocks_skipped_total++`）；命中块经 LRU 缓存或 `SegmentCodec.readBlock` 读取并校验块 CRC（`segment_blocks_loaded_total++`）；只对块内时间范围过滤后的点执行谓词。
+3. 内存分区按候选分区与时间范围遍历内存点。
+4. 用 `LinkedHashMap<(seriesKey, ts), RawPoint>` 合并去重（段旧→新，内存最后），排序后按查询参数裁剪。
+5. `count` / `latest` 有独立扫描路径（不排序）；`stats()` 只用段索引/内存元数据，不加载数据块；`series()` 需要还原标签组合，会读取块。
 
-## 6. 持久化与提交协议（摘要）
+### SQL 与聚合
 
-`manifest.zts` 是唯一提交点，记录：`partitionMillis`、`retentionMillis`、`nextSegmentSeq`、`walOffset`、生效段清单（文件名/measurement/partitionStart/minTs/maxTs/点数）。
+- `querySql(sql)` 在读锁内由 `SqlEngine` 解析：SELECT 列表 / WHERE / GROUP BY `time(interval)` + 标签 / ORDER BY / LIMIT/OFFSET。
+- WHERE 顶层 AND 条件中：`time` 比较下推为 `[from, to)`；标签等值/不等/正则/IN 下推为 `TagMatcher`；`MATCH` 下推为 `FullTextMatcher`；剩余条件作为谓词在所有候选点上求值（保证语义等价）。
+- 聚合复用 `TsQuery.Agg` 的聚合实现；`GROUP BY time(interval)` 按 `floorDiv(ts, interval) * interval` 分桶；`count(*)` 计所有点，`count(f)` 计字段存在点，其余聚合仅数值字段。
+- `TsQuery` 聚合支持 `groupBy` 标签、`timeOffset`、`Fill`（NONE/ZERO/PREVIOUS/LINEAR/NULL）、`skip`/`limit`；`INCREASE/RATE` 将「当前值 < 前值」视为计数器归零。
 
-提交序列（`flush` / 删除 / 自动 flush 共用 `commit`）：
+## 6. 跨分区段合并与删除
 
-1. 为每个「有内存点或 dirty」的分区合并去重生成新段文件（临时文件 + 可选 fsync + 原子改名）。
-2. 写 manifest（`walOffset = 提交前 WAL 大小`，清单只含新段），原子替换 —— **提交点**。
-3. 删除旧段（第 2 步之后再删，崩溃只会留孤儿，打开时清理）。
-4. 截断 WAL；若 WAL 非空再写一次 manifest（`walOffset = 0`）。
+- `compactRange(measurement, from, to)`（写锁）：先把所有内存点落盘到各自分区段（不单独提交）；收集与 `[from, to)` 相交的普通分区段与跨分区段，候选 >= 2 时把所有候选段的全部点按 `seq` 合并（内存最新）、去重排序，写成一个 `spanning=true` 的新 v3 段（`partitionStart = minTs 所在分区`），旧候选段移出模型进入 obsolete，单次 `commit` 完成替换；返回新段点数。
+- 存在跨分区段的 measurement 执行删除（`deleteRange/deleteBefore/deleteSeries/deleteMeasurement/applyRetention`）：先按 `seq` 合并全 measurement 所有段与内存点（内存最新）并去重，若命中删除则整测量重写为一个新跨分区段（或清空）并清理全部旧段——避免新段 `seq` 更大而让被覆盖的旧值复活；未命中删除时仅把内存点按分区正常 flush。
+- 无跨分区段时删除按分区合并旧段 + 内存 → 过滤 → 重写（只有确实删除或存在未落盘内存点的分区才重写），保证 WAL 截断安全。
 
-打开时：读 manifest → 按清单加载段（校验 measurement / partitionStart / 点数，缺失或损坏直接报错）→ 清理孤儿 `seg-*.zts` 与 `*.tmp`（不认识的非 `seg-*` `.zts` 视为污染报错）→ 若 WAL 大小 < `walOffset` 则复位为 0 → `loadWalFrom(walOffset)` 重放并截断损坏尾帧 → 重放点进入内存（同键覆盖）。无 manifest 的旧目录：扫描全部旧段（v1/v2）+ WAL 全量重放，然后补写 manifest。
+## 7. 持久化与提交协议（摘要）
 
-## 7. 并发与锁
+`manifest.zts` 是唯一提交点（v2）：`partitionMillis`、`retentionMillis`、`nextSegmentSeq`、`walOffset`、段清单（fileName/measurement/partitionStart/minTs/maxTs/pointCount/seq/spanning）。v1 manifest 兼容读取，下次提交写 v2。
 
-- `ReentrantReadWriteLock`：查询/统计持有读锁；写、删除、flush、自动 flush、`setRetention`、`close` 持有写锁；WAL 追加与段写入均在写锁内，天然单写者。
-- 数据目录级独占文件锁 `LOCK`（`FileChannel.tryLock`），默认开启；`exclusiveLock(false)` 可关闭（仅供测试/特殊场景，同一目录多实例写入不在保证范围内）。
+提交序列（`flush` / 删除 / `compactRange` / 自动 flush / 后台 flush 共用 `commit`）：
 
-## 8. 已知边界
+1. 写新段文件（临时文件 + 可选 fsync + 原子改名）。
+2. 写 manifest（`walOffset = 提交前 WAL 大小`）—— 提交点。
+3. 删除旧段（提交后删除，崩溃只留孤儿，打开时清理）。
+4. 截断 WAL；若有 WAL 字节再写一次 manifest（`walOffset = 0`）。
 
-当前不包含：SQL 查询语言、HTTP / 远程协议、多节点集群 / 分片复制、复杂文本索引、持续后台 compaction 线程、跨分区段合并、段级二级标签索引；聚合与原始查询基于内存扫描（分区裁剪 + 段内顺序扫描），适合单机嵌入式场景。后续候选：段懒加载 + LRU、块级 min/max 时间索引、持久化降采样 rollup、查询 DSL。
+打开时：读 manifest → 按清单加载段（v3 只读索引；校验 measurement/partitionStart/pointCount 与索引/旧解码结果一致；缺失或损坏直接报错）→ 清理孤儿段/临时文件 → `walSize < walOffset` 复位 → 重放 WAL 并截断损坏尾帧 → 重放点进入内存（同键覆盖）。无 manifest 的旧目录：扫描全部旧段（v1/v2 eager）+ 全量重放 WAL，补写 v2 manifest。`rollups.json` 独立原子替换持久化规则与 watermark（不参与 manifest 提交点）。
+
+## 8. 后台维护、HTTP 与集群
+
+- **后台维护**：`ScheduledExecutorService` 单 daemon 线程，周期执行 retention 清理（若 `retentionMillis > 0`）+ 脏内存分区 flush；写锁内执行，`closed` 检查；记录 `background_compactions_total` 与耗时。
+- **HTTP**：每请求独立线程池；写/查/聚合/SQL 全部复用 `Tsdb` 公开 API；错误映射：`ZTsdbException`/`IllegalArgumentException` → 400，其余 500；未知路径 404，方法不符 405。
+- **集群**：`owners(measurement)` 用 `SHA-256(measurement + "\0" + memberUrl)` 前 8 字节打分降序取前 `replicationFactor` 个成员（纯函数，节点间无需协调）；写同步发往所有 owner，任一失败收集后抛错；读按 owner 顺序尝试，失败自动回退下一副本；`isSelf` 时直接访问本地 `Tsdb`。
+
+## 9. 并发与锁
+
+- `ReentrantReadWriteLock`：查询/统计/SQL 持有读锁；写、删除、flush、compactRange、rollup 执行、setRetention、后台维护、close 持有写锁（写锁可重入，`rollup`/自动 flush/内部提交均在已持锁上下文调用内部方法）。
+- 块缓存使用独立 `synchronized` LRU；数据目录独占文件锁 `LOCK`（`FileChannel.tryLock`，默认开启）。
+
+## 10. 已知边界
+
+- 集群不做共识/选主/自动故障转移与自动重新分片；写要求全部副本成功（可能部分写入）；成员变更需人工同步配置；集群读覆盖原始点/全文检索，跨分片聚合/SQL 未做 scatter-gather。
+- HTTP 无鉴权/TLS/限流；SQL 为子集（无 JOIN/子查询/HAVING/多 measurement）；全文分词为 ASCII 整词 + CJK 单字/bigram，AND 语义无排序打分。
+- rollup 由调用方通过 `runRollup(s)` 触发（后台线程不自动运行）；迟到数据推进 watermark 后不回算。
+- 段级标签索引是段内值字典（整段排除），不是逐标签倒排求交。

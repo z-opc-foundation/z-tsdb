@@ -41,7 +41,7 @@ import java.util.zip.CRC32;
 final class TsStorage implements AutoCloseable {
     private static final int WAL_MAGIC = 0x5A545357; // ZTSW
     private static final int MANIFEST_MAGIC = 0x5A54534D; // ZTSM
-    private static final int MANIFEST_VERSION = 1;
+    private static final int MANIFEST_VERSION = 2;
     private static final String MANIFEST_FILE = "manifest.zts";
     private static final String WAL_FILE = "wal.log";
     private static final String LOCK_FILE = "LOCK";
@@ -49,7 +49,8 @@ final class TsStorage implements AutoCloseable {
 
     record Entry(String measurement, RawPoint point) {}
 
-    record SegmentMeta(String fileName, String measurement, long partitionStart, long minTs, long maxTs, long pointCount) {}
+    record SegmentMeta(String fileName, String measurement, long partitionStart, long minTs, long maxTs,
+                       long pointCount, long seq, boolean spanning) {}
 
     record ManifestData(long partitionMillis, long retentionMillis, long nextSegmentSeq, long walOffset,
                         List<SegmentMeta> segments) {
@@ -157,7 +158,7 @@ final class TsStorage implements AutoCloseable {
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(body));
             if (in.readInt() != MANIFEST_MAGIC) throw new ZTsdbException("manifest 魔数错误");
             int version = in.readInt();
-            if (version != MANIFEST_VERSION) throw new ZTsdbException("不支持的 manifest 版本: " + version);
+            if (version < 1 || version > MANIFEST_VERSION) throw new ZTsdbException("不支持的 manifest 版本: " + version);
             long partitionMillis = in.readLong();
             long retentionMillis = in.readLong();
             long nextSeq = in.readLong();
@@ -166,8 +167,19 @@ final class TsStorage implements AutoCloseable {
             if (segCount < 0 || segCount > 1_000_000) throw new ZTsdbException("manifest 段数量非法: " + segCount);
             List<SegmentMeta> segs = new ArrayList<>(segCount);
             for (int i = 0; i < segCount; i++) {
-                segs.add(new SegmentMeta(readString(in), readString(in), in.readLong(), in.readLong(),
-                        in.readLong(), in.readLong()));
+                String fileName = readString(in);
+                String measurement = readString(in);
+                long partitionStart = in.readLong();
+                long minTs = in.readLong();
+                long maxTs = in.readLong();
+                long pointCount = in.readLong();
+                long seq = 0;
+                boolean spanning = false;
+                if (version >= 2) {
+                    seq = in.readLong();
+                    spanning = in.readBoolean();
+                }
+                segs.add(new SegmentMeta(fileName, measurement, partitionStart, minTs, maxTs, pointCount, seq, spanning));
             }
             return new ManifestData(partitionMillis, retentionMillis, nextSeq, walOffset, List.copyOf(segs));
         } catch (IOException e) {
@@ -194,6 +206,8 @@ final class TsStorage implements AutoCloseable {
                 out.writeLong(meta.minTs());
                 out.writeLong(meta.maxTs());
                 out.writeLong(meta.pointCount());
+                out.writeLong(meta.seq());
+                out.writeBoolean(meta.spanning());
             }
             out.flush();
             byte[] body = bos.toByteArray();

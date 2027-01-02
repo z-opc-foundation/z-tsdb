@@ -1,17 +1,19 @@
 # 01 · 磁盘格式规范
 
-> 对应 v2.0.0。所有多字节整数为大端（`DataOutputStream` 默认），字符串为 `int 字节长 + UTF-8`（`-1` 表示 null）。
+> 对应 v3.0.0。所有多字节整数为大端（`DataOutputStream` 默认），字符串为 `int 字节长 + UTF-8`（`-1` 表示 null）。
 
 ## 1. 目录布局
 
 ```
 <dir>/
   LOCK              独占文件锁（空文件，进程存活期间持有）
-  manifest.zts      提交点（CRC32 尾）
+  manifest.zts      提交点（v2，CRC32 尾）
   manifest.zts.tmp  写 manifest 时的临时文件，原子改名
+  rollups.json      持久化降采样规则 + watermark（临时文件 + 原子改名）
+  rollups.json.tmp
   wal.log           WAL 帧（提交后截断为 0 字节）
   segments/
-    seg-<base36 时间>-<seq>.zts   列式段（CRC32 尾）
+    seg-<base36 时间>-<seq>.zts   列式块段（v3 当前编码，兼容读 v1/v2）
     *.tmp                         段写入临时文件
 ```
 
@@ -19,23 +21,27 @@
 
 ```
 int    magic = 0x5A54534D ("ZTSM")
-int    version = 1
+int    version = 2
 long   partitionMillis
 long   retentionMillis          (-1 表示未设置)
-long   nextSegmentSeq           下一段序号（单调递增）
+long   nextSegmentSeq           下一段序号（单调递增；v3 跨分区段也消耗序号）
 long   walOffset                wal.log 前 walOffset 字节已被清单内段覆盖，重放从该偏移开始
 int    segmentCount
 repeat segmentCount:
-  string fileName               segments/ 下的文件名
-  string measurement
-  long   partitionStart
-  long   minTs
-  long   maxTs
-  long   pointCount
+  string  fileName              segments/ 下的文件名
+  string  measurement
+  long    partitionStart        跨分区段为 minTs 所在分区起点
+  long    minTs
+  long    maxTs
+  long    pointCount
+  long    seq                   v2 新增：段写入序号，跨段 LWW 定序依据
+  boolean spanning              v2 新增：true 表示跨分区段（不挂常规分区）
 int    crc32                    覆盖以上全部字节
 ```
 
-写入方式：写 `manifest.zts.tmp`（可选 fsync）→ `ATOMIC_MOVE` 覆盖 `manifest.zts`。读到 CRC 错误 / 魔数错误 / 版本不符直接抛 `ZTsdbException`。
+兼容：读取 `version = 1`（无 `seq`/`spanning` 字段）时，`seq` 从文件名 `seg-<time>-<seq>.zts` 解析，`spanning = false`；下次 `commit` 写出 v2。版本非 1/2、CRC 错误、魔数错误直接抛 `ZTsdbException`。
+
+写入方式：写 `manifest.zts.tmp`（可选 fsync）→ `ATOMIC_MOVE` 覆盖 `manifest.zts`。
 
 ## 3. wal.log
 
@@ -59,26 +65,65 @@ byte[] payload
 - 重放从 `walOffset` 开始（`walOffset > 文件大小` 时按 0 处理并立刻把 manifest 复位为 0）。
 - 逐帧校验 magic / 长度 / CRC；遇到第一帧非法即停止，并把文件截断到最后一个合法帧末尾（半截写崩溃）。
 - entry 重放进内存分区时按 `(seriesKey, timestamp)` 去重（同键后者覆盖）。
+- rollup 产出同样追加 WAL 帧后再进入内存。
 
 ## 4. 列式段 seg-*.zts
 
-### 4.1 头部与尾部
+### 4.1 文件布局（v3）
 
 ```
 int    magic = 0x5A545353 ("ZTSS")
-int    version               2=当前编码；1=旧版（仍可读）
+int    version = 3
 string measurement
 long   partitionStart
 int    pointCount
---- 仅 version >= 2 ---
 long   minTimestamp
 long   maxTimestamp
---- 列数据 ---
-timestamps → tags → fields
-int    crc32                 覆盖前面全部字节
+int    blockCount
+--- 数据块区（顺序存放 blockCount 个块，每块最多 256 点，按时间戳升序切块） ---
+block[0]  block[1] ...
+--- 索引区 ---
+int    blockCount
+repeat blockCount:
+  long   minTs
+  long   maxTs
+  int    pointCount
+  long   offset                块在文件中的起始偏移
+  int    length                块字节长度
+  int    crc32                 块字节的 CRC32
+  int    textFieldCount
+  repeat:
+    string field
+    int    tokenCount
+    repeat tokenCount: string token     块内该字符串字段出现的全部全文 token（排序去重）
+int    tagKeyCount
+repeat:
+  string key
+  int    valueCount
+  repeat valueCount: string value       段级标签值字典
+int    fieldCount
+repeat:
+  string field
+  byte   typeOrdinal
+int    seriesCount
+repeat seriesCount: string seriesKey    段内去重序列键（供 stats 免加载统计）
+--- 尾部 16 字节 ---
+long   indexOffset
+int    indexLength
+int    indexCrc32              索引区 CRC32
 ```
 
-### 4.2 时间戳列
+索引区中的 `minTs/maxTs` 为块首/末点时间戳；块内 `textTokens` 覆盖块内该字段全部 STRING 值的分词 token；`tagDictionary`、`fieldTypes` 为段级汇总。
+
+### 4.2 数据块内部布局
+
+每个块独立使用 v1/v2 的列式编码（块内点数 ≤ 256，按块内升序点重建）：
+
+```
+timestamps → tags → fields
+```
+
+#### 时间戳列
 
 按时间戳升序排列后做 delta-of-delta，zigzag varint：
 
@@ -86,7 +131,7 @@ int    crc32                 覆盖前面全部字节
 - `ts[1] - ts[0]` 为第一段 delta（zigzag varint）；
 - `ts[i] - ts[i-1] - prevDelta` 为 dod（zigzag varint）。
 
-### 4.3 标签列
+#### 标签列
 
 ```
 int     tagKeyCount
@@ -99,7 +144,7 @@ repeat:
 
 标签键按字典序写出；每点重建标签 Map（`LinkedHashMap`）。
 
-### 4.4 字段列
+#### 字段列
 
 ```
 int     fieldCount
@@ -113,13 +158,12 @@ repeat:
 
 | 类型 | 编码 |
 |---|---|
-| DOUBLE (v2) | **Gorilla 位流**：`int byteLen` + `byte[]`（MSB-first 位打包，见 4.5） |
-| DOUBLE (v1) | 每个值与前值做按位异或，unsigned varint（`prevBits` 初值 0） |
+| DOUBLE | **Gorilla 位流**：`int byteLen` + `byte[]`（MSB-first 位打包，见 4.3） |
 | LONG | 差值的 zigzag varint（`prev` 初值 0） |
 | STRING | `int dictSize` + 字典字符串 + 每个现值 unsigned varint 下标 |
 | BOOLEAN | `byte[(presentCount + 7) / 8]` 位打包（按 present 顺序） |
 
-### 4.5 Gorilla DOUBLE 位流
+### 4.3 Gorilla DOUBLE 位流
 
 对 present 序列 `d0, d1, ...`：
 
@@ -132,14 +176,21 @@ repeat:
 
 解码：读 `control`，`0` → 与上一个值相同；`1` 再读 `second`，`0` → 复用窗口（`len = 64 - prevLeading - prevTrailing`），`1` → 读 `leading(5) / len-1(6)` 得窗口 `trailing = 64 - leading - len`；把有效位合并进上一个值的对应位段即得当前 bits。最后不足 8 位的尾字节补 0。
 
+### 4.4 兼容读取 v1 / v2 段
+
+- v1：`ZTSS` + version=1 + measurement + partitionStart + pointCount + 旧列式数据（时间戳 + 标签 + 字段；DOUBLE 为异或 varint）+ 整文件 CRC32。
+- v2：v1 头增加 `minTimestamp`/`maxTimestamp`（位于 pointCount 之后），DOUBLE 改为 Gorilla 位流，整文件 CRC32 尾。
+- 打开时 `SegmentCodec.tryReadIndex` 只读头部与尾部 16 字节尾部指针：版本 != 3 返回 `null`，由调用方整文件解码为 eager 段（旧目录/旧段兼容）；v3 只读取并校验索引区（索引 CRC、头/索引一致性），不加载数据块。
+- 块读取：按 `BlockMeta.offset/length` 定位读取并校验块 CRC32，解码列数据为 `List<RawPoint>`（经块 LRU 缓存）。
+
 ## 5. 提交协议与崩溃窗口
 
-提交（`flush` / 删除 / 自动 flush）：
+提交（`flush` / 删除 / `compactRange` / 自动 flush / 后台 flush）：
 
 ```
-A. 为每个 dirty 或有内存点的分区：合并旧段 + 内存 → 去重(last-write-wins) → 排序 → 写新段文件（.tmp → 原子改名）
-B. 写 manifest M1：生效段清单 = 当前内存模型里的段，walOffset = 提交前 wal.log 大小 N
-C. 删除旧段文件（A 中被替换的段）
+A. 为每个需要重写的分区（或跨分区合并/删除时的整 measurement）生成新段文件（.tmp → 原子改名）
+B. 写 manifest M1（v2）：生效段清单 = 当前内存模型里的段（含 seq/spanning），walOffset = 提交前 wal.log 大小 N
+C. 删除旧段文件（A 中被替换/合并的段）
 D. wal.log 截断为 0
 E. 若 N > 0：写 manifest M2（walOffset = 0）
 ```
@@ -147,16 +198,26 @@ E. 若 N > 0：写 manifest M2（walOffset = 0）
 | 崩溃点 | 磁盘状态 | 恢复结果 |
 |---|---|---|
 | A 中（新段已写、manifest 未换） | 旧 manifest + 完整旧段 + 完整 WAL + 新段孤儿 | 按旧 manifest 加载旧段，重放全部 WAL → 数据完整；孤儿新段被清理 |
-| A 后 B 前（manifest 仍是旧提交） | 同上 | 同上（旧段未删除） |
-| B 后 C 前（M1 已提交） | 新段已列清单，旧段遗留为孤儿，WAL 仍是 N 字节 | 新段已含全部点；`walOffset=N` 跳过 WAL 已覆盖字节，不重复；旧段清理 |
-| C 后 D 前 | M1 + 新段，WAL 仍是 N 字节 | 同上一行（`walOffset=N` 跳过全部旧帧） |
-| D 后 E 前 | M1（`walOffset=N`）但 wal.log 0 字节 | 打开时发现 `walSize(0) < walOffset(N)` → 偏移复位 0 并回写 manifest；新写入从 0 追加，不丢 |
+| A 后 B 前 | 同上 | 同上（旧段未删除） |
+| B 后 C 前（M1 已提交） | 新段已列清单，旧段遗留为孤儿，WAL 仍是 N 字节 | 新段已含全部点；`walOffset=N` 跳过 WAL 已覆盖字节；旧段清理 |
+| C 后 D 前 | M1 + 新段，WAL 仍是 N 字节 | 同上 |
+| D 后 E 前 | M1（`walOffset=N`）但 wal.log 0 字节 | 打开时发现 `walSize(0) < walOffset(N)` → 偏移复位 0 并回写 manifest |
 | E 后 | M2（`walOffset=0`）+ 空 WAL + 新段 | 正常 |
 
-删除路径共用该协议：删除后受影响分区被标 `dirty`（或整段清空）并进入 A，manifest 提交时旧段被移出清单，WAL 被 `walOffset` 跳过/截断，因此已删除数据不会从 WAL 复活。
+删除/合并路径共用该协议：被删/被合并段移出清单进入 obsolete，manifest 提交后删除旧段并截断/跳过 WAL，因此已删除数据不会从 WAL 复活；跨分区段与普通分区段的 LWW 由 `seq` 定序（新段序号总是更大，因此删除后整测量重写避免旧值复活）。
 
-## 6. 旧版目录迁移（1.0.0 → 2.0.0）
+## 6. rollups.json
 
-- 1.0.0 目录无 `manifest.zts`，`segments/seg-*.zts` 为 v1 格式，`wal.log` 从偏移 0 重放。
-- 2.0.0 首次 `open`：未读到 manifest → 扫描 `segments/` 全部 `.zts`（v1/v2 均可解码）→ `loadWalFrom(0)` 全量重放 → 以当前内存模型生成并写出 manifest（`walOffset=0`、`nextSegmentSeq` 取旧段文件名最大序号 + 1）。
-- 之后首次 `flush` 会把旧段合并重写为 v2 段并删除旧段。
+```json
+{"version":1,"rules":[{"id":"latency_1m","source":"cpu","target":"cpu_rollup_60000ms","field":"value",
+  "agg":"AVG","interval":60000,"quantile":0.5,"watermark":1700000280000}]}
+```
+
+- 规则字段：`id/source/target/field/agg/interval/quantile/watermark`；写入走 `.tmp` + fsync + 原子替换。
+- `runRollup(id, uptoMillis)`：仅处理 `[watermark, floor(uptoMillis/interval)*interval)` 的完整桶，写入目标 measurement 同标签序列（时间戳=桶起点，值=聚合结果；`COUNT` 写 LONG，其余写 DOUBLE），随后先写 WAL 再更新内存并持久化新 watermark；重复运行不重复产出。
+
+## 7. 旧版目录迁移（2.0.0 → 3.0.0）
+
+- 2.0.0 的 v1/v2 段、v1 manifest 均可直接打开：v1/v2 段整段解码为 eager 段参与查询；v1 manifest 解析时补 `seq`（取自文件名）与 `spanning=false`。
+- 首次被重写（flush / 删除合并 / compactRange）的分区段升级为 v3；manifest 在下次提交时写为 v2。
+- 3.0.0 为当前 release 版本；1.0.0 目录仍按无 manifest 旧目录路径迁移（扫描旧段 + 全量重放 WAL + 补写 manifest）。

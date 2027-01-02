@@ -33,6 +33,11 @@ public final class TsMetrics {
     private long manifestCommits;
     private long scannedPoints;
     private long returnedPoints;
+    private long blocksLoaded;
+    private long blocksSkipped;
+    private long segmentsPruned;
+    private long backgroundCompactions;
+    private long backgroundCompactionTimeMillis;
     private long totalLatencyNanos;
     private long maxLatencyNanos;
 
@@ -94,6 +99,23 @@ public final class TsMetrics {
         if (n > 0) manifestCommits += n;
     }
 
+    public synchronized void recordBlockLoad() {
+        blocksLoaded++;
+    }
+
+    public synchronized void recordBlockSkipped() {
+        blocksSkipped++;
+    }
+
+    public synchronized void recordSegmentPruned() {
+        segmentsPruned++;
+    }
+
+    public synchronized void recordBackgroundMaintenance(long nanos) {
+        backgroundCompactions++;
+        backgroundCompactionTimeMillis += nanos / 1_000_000L;
+    }
+
     private void finish(long nanos, String op, boolean success, String error) {
         totalLatencyNanos += nanos;
         if (nanos > maxLatencyNanos) maxLatencyNanos = nanos;
@@ -146,6 +168,11 @@ public final class TsMetrics {
         m.put("manifest_commits_total", manifestCommits);
         m.put("query_scanned_points_total", scannedPoints);
         m.put("query_returned_points_total", returnedPoints);
+        m.put("segment_blocks_loaded_total", blocksLoaded);
+        m.put("segment_blocks_skipped_total", blocksSkipped);
+        m.put("segments_pruned_total", segmentsPruned);
+        m.put("background_compactions_total", backgroundCompactions);
+        m.put("background_compaction_time_ms", backgroundCompactionTimeMillis);
         m.put("latency_total_ms", Math.round(totalLatencyNanos / 1_000_000.0 * 1000.0) / 1000.0);
         m.put("latency_avg_ms", Math.round(averageLatencyMillis() * 1000.0) / 1000.0);
         m.put("latency_max_ms", Math.round(maxLatencyNanos / 1_000_000.0 * 1000.0) / 1000.0);
