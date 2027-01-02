@@ -1,6 +1,6 @@
 # 00 · 总体设计
 
-> 口径截至 2027-01-02 `main`（v3.0.0）。README 的「特性 / 快速开始 / 边界」是逐条细节的权威位置；磁盘格式细节与崩溃恢复时序见 [`01-storage-format.md`](01-storage-format.md)。
+> 口径截至 2027-01-02 `main`（v3.1.0）。README 的「特性 / 快速开始 / 边界」是逐条细节的权威位置；磁盘格式细节与崩溃恢复时序见 [`01-storage-format.md`](01-storage-format.md)。
 
 ## 1. 这仓解决什么问题
 
@@ -17,8 +17,9 @@ com.zifang.z.tsdb
 ├── TextTokenizer         （包内）ASCII 整词 + CJK 单字/bigram 分词
 ├── SqlEngine / SqlResult （包内引擎 + 公开结果）SQL 子集解析与执行
 ├── Json                  零依赖 JSON 编解码（HTTP/集群/rollups 配置共用）
-├── TsdbHttpServer        JDK 内置 HttpServer 的 HTTP API
+├── TsdbHttpServer        JDK 内置 HttpServer 的 HTTP API（查询/写入/SQL + 管理端点）
 ├── RollupRule            持久化降采样规则（rollups.json）
+├── SnapshotInfo          一致性快照元数据（snapshot.json 的 SHA-256 清单）
 ├── TsResult / TsdbStats / RawPoint / WritePoint / MeasurementSchema / FieldType
 ├── TsMetrics             内置观测
 ├── TsStorage             （包内）持久化：manifest v2 / WAL / 段文件 / 文件锁
@@ -67,9 +68,10 @@ com.zifang.z.tsdb.cluster
 
 ### SQL 与聚合
 
-- `querySql(sql)` 在读锁内由 `SqlEngine` 解析：SELECT 列表 / WHERE / GROUP BY `time(interval)` + 标签 / ORDER BY / LIMIT/OFFSET。
+- `querySql(sql)` 在读锁内由 `SqlEngine` 解析：SELECT 列表 / WHERE / GROUP BY `time(interval)` + 标签 / HAVING / ORDER BY（可多列）/ LIMIT/OFFSET。
 - WHERE 顶层 AND 条件中：`time` 比较下推为 `[from, to)`；标签等值/不等/正则/IN 下推为 `TagMatcher`；`MATCH` 下推为 `FullTextMatcher`；剩余条件作为谓词在所有候选点上求值（保证语义等价）。
 - 聚合复用 `TsQuery.Agg` 的聚合实现；`GROUP BY time(interval)` 按 `floorDiv(ts, interval) * interval` 分桶；`count(*)` 计所有点，`count(f)` 计字段存在点，其余聚合仅数值字段。
+- `HAVING` 在分组求值后、`ORDER BY`/`LIMIT`/`OFFSET` 之前过滤：左值可引用 SELECT 列别名（分组标签/时间/聚合别名）或与 SELECT 中相同的聚合函数，右侧为常量/时间值，支持比较、正则、`AND/OR/NOT` 与括号；非聚合查询带 `HAVING` 直接报错。
 - `TsQuery` 聚合支持 `groupBy` 标签、`timeOffset`、`Fill`（NONE/ZERO/PREVIOUS/LINEAR/NULL）、`skip`/`limit`；`INCREASE/RATE` 将「当前值 < 前值」视为计数器归零。
 
 ## 6. 跨分区段合并与删除
@@ -94,8 +96,9 @@ com.zifang.z.tsdb.cluster
 ## 8. 后台维护、HTTP 与集群
 
 - **后台维护**：`ScheduledExecutorService` 单 daemon 线程，周期执行 retention 清理（若 `retentionMillis > 0`）+ 脏内存分区 flush；写锁内执行，`closed` 检查；记录 `background_compactions_total` 与耗时。
-- **HTTP**：每请求独立线程池；写/查/聚合/SQL 全部复用 `Tsdb` 公开 API；错误映射：`ZTsdbException`/`IllegalArgumentException` → 400，其余 500；未知路径 404，方法不符 405。
-- **集群**：`owners(measurement)` 用 `SHA-256(measurement + "\0" + memberUrl)` 前 8 字节打分降序取前 `replicationFactor` 个成员（纯函数，节点间无需协调）；写同步发往所有 owner，任一失败收集后抛错；读按 owner 顺序尝试，失败自动回退下一副本；`isSelf` 时直接访问本地 `Tsdb`。
+- **HTTP**：每请求独立线程池；写/查/聚合/SQL 与管理端点（`/api/v1/series`、`/tags`、`/rollups`、`/rollup`、`/delete`、`/compact`、`/snapshot`）全部复用 `Tsdb` 公开 API；错误映射：`ZTsdbException`/`IllegalArgumentException` → 400，其余 500；未知路径 404，方法不符 405。
+- **集群**：`owners(measurement)` 用 `SHA-256(measurement + "\0" + memberUrl)` 前 8 字节打分降序取前 `replicationFactor` 个成员（纯函数，节点间无需协调）；写与管理操作（`deleteRange`/`deleteSeries`/`deleteMeasurement`/`compactRange`）同步发往所有 owner，任一失败收集后抛错；读按 owner 顺序尝试，失败自动回退下一副本；`isSelf` 时直接访问本地 `Tsdb`（管理操作本地直调、远端走对应 HTTP 端点）。
+- **快照**：`snapshot(targetDir)` 写锁内先 `flushInternal`，复制 manifest、清单内段与 rollups.json 到空目录并计算每个文件 SHA-256 写入 `snapshot.json`（`SnapshotInfo`）；`verifySnapshot(dir)` 逐文件核对大小与哈希并校验 manifest 哈希；快照目录可直接作为数据目录打开，不含 WAL/LOCK。
 
 ## 9. 并发与锁
 
@@ -105,6 +108,7 @@ com.zifang.z.tsdb.cluster
 ## 10. 已知边界
 
 - 集群不做共识/选主/自动故障转移与自动重新分片；写要求全部副本成功（可能部分写入）；成员变更需人工同步配置；集群读覆盖原始点/全文检索，跨分片聚合/SQL 未做 scatter-gather。
-- HTTP 无鉴权/TLS/限流；SQL 为子集（无 JOIN/子查询/HAVING/多 measurement）；全文分词为 ASCII 整词 + CJK 单字/bigram，AND 语义无排序打分。
+- HTTP 无鉴权/TLS/限流；SQL 为子集（无 JOIN/子查询/多 measurement；`HAVING` 只能引用已选列别名或已选聚合，无聚合间算术表达式）；全文分词为 ASCII 整词 + CJK 单字/bigram，AND 语义无排序打分。
+- 快照为写锁 + flush 的进程内一致性复制（阻塞写入，非增量/硬链接），内存库不支持；快照目录被打开写入后 `snapshot.json` 不再对应当前内容。
 - rollup 由调用方通过 `runRollup(s)` 触发（后台线程不自动运行）；迟到数据推进 watermark 后不回算。
 - 段级标签索引是段内值字典（整段排除），不是逐标签倒排求交。

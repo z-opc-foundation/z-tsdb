@@ -21,7 +21,7 @@
 - **SQL 查询子集**：`db.querySql(sql)` / `SqlResult`（列 + 行）：
   - `SELECT * | 列 [AS 别名] | 聚合(...) [AS 别名] FROM measurement`
   - `WHERE` 支持 `AND/OR/NOT`、`= != <> < <= > >=`、`=~`/`!~`（全串正则）、`IN`、`BETWEEN`、`IS [NOT] NULL`、`MATCH(field,'查询')`，值为数字、字符串、时间字面量（ISO-8601 / `yyyy-MM-dd`）与 `now() - 5m`。
-  - `GROUP BY time(1m)[, tag...] | tag...`、`ORDER BY 列 [ASC|DESC]`、`LIMIT n [OFFSET m]`。
+  - `GROUP BY time(1m)[, tag...] | tag...`、`HAVING 聚合条件`（支持聚合别名或已选聚合函数、比较运算/正则、`AND/OR/NOT` 与括号，在 `ORDER BY`/`LIMIT` 之前过滤分组）、`ORDER BY 列 [ASC|DESC][, ...]`（多列排序）、`LIMIT n [OFFSET m]`。
   - 聚合函数：`count(*)` / `count(f)` / `sum` / `avg` / `min` / `max` / `first` / `last` / `range` / `stddev` / `median` / `quantile(f, q)` / `increase` / `rate` / `derivative`；聚合查询允许选择 GROUP BY 中的标签列；时间桶聚合自动在结果首列输出 `time`。
   - WHERE 中顶层的 `time` 比较、标签等值/IN/正则与 `MATCH` 会被下推为时间范围、`TagMatcher`、`FullTextMatcher` 以复用分区/段/块裁剪，再对点执行完整谓词。
 - **HTTP 服务**：`TsdbHttpServer`（JDK 内置 `com.sun.net.httpserver`，零依赖，默认绑定 `127.0.0.1`，支持端口 0 随机端口）：
@@ -30,9 +30,11 @@
   - `POST /api/v1/query_raw`（from/to/tags/where/match/order/limit/offset）
   - `POST /api/v1/query`（聚合：measurement/field/agg/from/to/interval/timeOffset/quantile/groupBy/fill/tags/match/limit/offset）
   - `POST /api/v1/sql`（JSON `{"sql":"..."}` 或请求体直接为 SQL 文本）
+  - 管理/元数据端点：`GET /api/v1/series?measurement=`（标签序列）、`GET /api/v1/tags?measurement=`（标签键与取值）、`GET /api/v1/rollups`、`POST /api/v1/rollup`（`{"id","upto"}`，省略 id 执行全部规则）、`POST /api/v1/delete`（`type = range / before / series / measurement / retention`）、`POST /api/v1/compact`（`measurement` 可选，`from/to` 可选）、`POST /api/v1/snapshot`（`{"dir":"..."}`）
+- **一致性快照与校验**：`db.snapshot(dir)` 在写锁内先 flush，再把 `manifest.zts`、生效段文件与 `rollups.json` 复制到空目录，写出带每个文件大小与 SHA-256 的 `snapshot.json`（返回 `SnapshotInfo`）；`Tsdb.verifySnapshot(dir)` 逐文件校验大小与 SHA-256；快照目录可直接 `Tsdb.open(dir)` 打开，不含 WAL/LOCK。
 - **多节点集群 / 分片复制（`com.zifang.z.tsdb.cluster`）**：
   - `ClusterConfig`：静态成员 URL 列表 + `replicationFactor`（默认 2）+ 请求超时。
-  - `ClusterNode`：按 measurement 做 rendezvous（SHA-256 打分）哈希选主及 N 个副本；写操作同步复制到全部 owner（本地直写，远端 HTTP `/api/v1/write`），任一副本失败抛 `ZTsdbException`；读操作按 owner 顺序尝试，失败自动回退下一个副本；支持 `queryRaw`、`search`、`writeBatch`（按 measurement 分组路由）、`health()`、`stopHttp()`。
+  - `ClusterNode`：按 measurement 做 rendezvous（SHA-256 打分）哈希选主及 N 个副本；写操作同步复制到全部 owner（本地直写，远端 HTTP `/api/v1/write`），任一副本失败抛 `ZTsdbException`；读操作按 owner 顺序尝试，失败自动回退下一个副本；支持 `queryRaw`、`search`、`writeBatch`（按 measurement 分组路由）、`health()`、`stopHttp()`；管理操作 `deleteRange`、`deleteSeries`、`deleteMeasurement`、`compactRange` 按 measurement 路由并广播到全部 owner（本地直写，远端走对应 HTTP 端点），任一副本失败抛错。
   - 能力边界：无共识/选主、无自动成员发现与重新分片、无 hinted handoff；写失败可能已部分落盘，需上层重试；集群读只覆盖原始点与全文检索（跨分片聚合/SQL 未做自动 scatter-gather）。
 - **持久化降采样 rollup**：`addRollup(...)` / `removeRollup(id)` / `rollupRules()` / `runRollup(id, uptoMillis)` / `runRollups(uptoMillis)`；规则（源 measurement、目标 measurement、字段、聚合、桶间隔、分位点、`watermark`）原子持久化到数据目录 `rollups.json`；`runRollup` 只处理右端 `<= uptoMillis` 的完整桶且按 `watermark` 增量推进，产出与普通写入一样先写 WAL 再进内存（目标 measurement 按同标签序列、时间戳=桶起点写入，COUNT 写 LONG，其余写 DOUBLE）。
 - **降采样/聚合查询 `TsQuery`**：`groupBy` 标签、时间桶 `interval`、对齐偏移 `timeOffset`、`AVG / SUM / MIN / MAX / COUNT / FIRST / LAST / RANGE / MEDIAN / STDDEV / QUANTILE / INCREASE / RATE / DERIVATIVE`、`skip` + `limit`、`fill`（`NONE / ZERO / PREVIOUS / LINEAR / NULL`）。
@@ -105,7 +107,13 @@ HTTP 示例：
 curl -s localhost:8080/health
 curl -s -X POST localhost:8080/api/v1/write -d '{"measurement":"cpu","timestamp":1000,"tags":{"host":"a"},"fields":{"v":1.5}}'
 curl -s -X POST localhost:8080/api/v1/query_raw -d '{"measurement":"cpu","from":0,"to":9999}'
-curl -s -X POST localhost:8080/api/v1/sql -d '{"sql":"SELECT host, avg(v) AS avg_v FROM cpu GROUP BY time(1m), host"}'
+curl -s -X POST localhost:8080/api/v1/sql -d '{"sql":"SELECT host, avg(v) AS avg_v FROM cpu GROUP BY time(1m), host HAVING avg_v > 10 ORDER BY time DESC, host"}'
+curl -s 'localhost:8080/api/v1/series?measurement=cpu'
+curl -s 'localhost:8080/api/v1/tags?measurement=cpu'
+curl -s -X POST localhost:8080/api/v1/rollup -d '{"id":"latency_1m","upto":1766000060000}'
+curl -s -X POST localhost:8080/api/v1/delete -d '{"type":"range","measurement":"cpu","from":0,"to":1000}'
+curl -s -X POST localhost:8080/api/v1/compact -d '{"measurement":"cpu"}'
+curl -s -X POST localhost:8080/api/v1/snapshot -d '{"dir":"/backup/tsdb-snap"}'
 curl -s localhost:8080/metrics
 ```
 
@@ -118,12 +126,13 @@ String prom = db.prometheusMetrics();
 TsdbStats stats = db.stats();
 ```
 
-## 升级说明（2.0.0 → 3.0.0）
+## 升级说明（2.0.0 → 3.1.0）
 
 - 段格式升级为 v3（分块 + 段级索引：块 min/max 时间、块 CRC、块/段全文 token、标签字典、序列键），仍可读 v1/v2 段；旧段在首次被重写（flush/删除合并）时升级为 v3。
 - manifest 升级为 v2（段元数据新增 `seq` 与 `spanning`），仍可读 v1 manifest；v1 manifest 在下次提交时写为 v2。
 - 新增公开类：`FullTextMatcher`、`TextTokenizer`（包内）、`SqlResult`、`Json`、`TsdbHttpServer`、`RollupRule`，以及 `com.zifang.z.tsdb.cluster` 下的 `ClusterConfig` / `ClusterClient` / `ClusterNode`；`SegmentCodec.Index`/`BlockMeta` 新增公开记录类型与 `tryReadIndex`/`readBlock`（包内）。原有公开 API 保持兼容。
 - `Tsdb.stats()` 不再为统计序列数加载全部数据块（v3 段索引包含序列键集合）。
+- 3.1.0：新增 `Tsdb.snapshot` / `Tsdb.verifySnapshot` + `SnapshotInfo`、HTTP 管理与元数据端点、SQL `HAVING` 与多列 `ORDER BY`、集群删除/合并广播；纯增量，磁盘格式与既有公开 API 不变。
 
 ## 写入与一致性
 
@@ -133,6 +142,10 @@ TsdbStats stats = db.stats();
 - 崩溃窗口覆盖（见 `_doc/001_arch/01-storage-format.md`）：写新段未提交 manifest → 孤儿清理；manifest 已提交但 WAL 未截断 → `walOffset` 跳过；WAL 已截断但 manifest 未复位 → 自动复位为 0。
 
 ## 目录结构
+
+快照目录（`snapshot(dir)` 生成）：`manifest.zts`、`segments/seg-*.zts`、`rollups.json`（若有）与 `snapshot.json`（SHA-256 清单），无 `wal.log` / `LOCK`。
+
+数据目录：
 
 ```
 <dir>/
@@ -148,9 +161,10 @@ TsdbStats stats = db.stats();
 
 仍不包含（有意保持轻量）：
 
-- 集群：无共识/选主/自动故障转移，静态成员配置，写要求全部副本成功，成员变更需人工同步，无自动重新分片与 hinted handoff；跨分片聚合/SQL 未做自动 scatter-gather（集群读为按 measurement 路由的原始点/全文检索）。
+- 集群：无共识/选主/自动故障转移，静态成员配置，写/删除/合并要求全部 owner 成功（失败可能部分副本已生效，需上层重试），成员变更需人工同步，无自动重新分片与 hinted handoff；跨分片聚合/SQL 未做自动 scatter-gather（集群读为按 measurement 路由的原始点/全文检索）；`deleteSeries` 的标签为完整精确标签集。
 - HTTP：无鉴权/TLS/限流，面向内网或本机；`com.sun.net.httpserver` 适合轻量场景。
-- SQL：子集语法，不支持 JOIN、子查询、HAVING、多 measurement、自定义函数；聚合仅数值字段（`count` 可统计任意字段）；`GROUP BY` 不含标签时结果不自动附带分组标签列。
+- SQL：子集语法，不支持 JOIN、子查询、多 measurement、自定义函数；`HAVING` 只能引用 SELECT 中的列别名或已选聚合函数，不支持未选聚合与聚合间算术表达式；聚合仅数值字段（`count` 可统计任意字段）；`GROUP BY` 不含标签时结果不自动附带分组标签列。
+- 快照：进程内基于写锁 + flush 的冷/温快照（非硬链接或并行增量备份），期间阻塞写入；内存库不支持快照；`snapshot.json` 校验只覆盖快照生成时的清单，快照目录被打开写入后元数据不再代表当前目录。
 - 文本索引：分词为 ASCII 整词 + CJK 单字/相邻 bigram，不是完整中文分词器；`MATCH` 为字段级 AND 语义，不支持短语/模糊/排序打分。
 - 持久化 rollup：按 watermark 手动/由调用方定时触发（后台维护线程仅做 retention 与 flush，不自动跑 rollup）；规则仅支持单源字段聚合到同标签序列；`uptoMillis` 之前的完整桶一旦推进不会回算，迟到数据需手工重置规则。
 - 段级标签索引是段内标签值字典（用于整段排除），不是逐标签倒排求交。

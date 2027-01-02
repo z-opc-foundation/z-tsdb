@@ -1,6 +1,6 @@
 # 01 · 磁盘格式规范
 
-> 对应 v3.0.0。所有多字节整数为大端（`DataOutputStream` 默认），字符串为 `int 字节长 + UTF-8`（`-1` 表示 null）。
+> 对应 v3.1.0。所有多字节整数为大端（`DataOutputStream` 默认），字符串为 `int 字节长 + UTF-8`（`-1` 表示 null）。
 
 ## 1. 目录布局
 
@@ -216,8 +216,35 @@ E. 若 N > 0：写 manifest M2（walOffset = 0）
 - 规则字段：`id/source/target/field/agg/interval/quantile/watermark`；写入走 `.tmp` + fsync + 原子替换。
 - `runRollup(id, uptoMillis)`：仅处理 `[watermark, floor(uptoMillis/interval)*interval)` 的完整桶，写入目标 measurement 同标签序列（时间戳=桶起点，值=聚合结果；`COUNT` 写 LONG，其余写 DOUBLE），随后先写 WAL 再更新内存并持久化新 watermark；重复运行不重复产出。
 
-## 7. 旧版目录迁移（2.0.0 → 3.0.0）
+## 7. 快照目录格式（snapshot.json）
+
+`Tsdb.snapshot(targetDir)` 在写锁内 flush 后生成独立数据目录：
+
+```
+<snapDir>/
+  manifest.zts            数据目录 manifest 的副本（v2）
+  segments/seg-*.zts      当前生效段文件副本（只复制 manifest 清单内段）
+  rollups.json            存在时复制
+  snapshot.json           快照元数据与 SHA-256 清单
+```
+
+`snapshot.json`：
+
+```json
+{"version":1,"created_at":1766000000000,"segment_count":2,"total_bytes":1234,
+ "manifest_sha256":"<64 hex>",
+ "files":[{"path":"manifest.zts","size":123,"sha256":"..."},
+          {"path":"segments/seg-...-1.zts","size":...},
+          {"path":"rollups.json","size":...,"sha256":"..."}]}
+```
+
+- `files` 含 `manifest.zts` 及所有复制文件；`total_bytes` 为各文件大小之和；`manifest_sha256` 与清单中 `manifest.zts` 的哈希一致。
+- `Tsdb.verifySnapshot(snapDir)` 校验版本、逐文件大小与 SHA-256（拒绝绝对路径/含 `\`/越界路径）、manifest 哈希一致性；`SnapshotInfo` 为对应元数据对象。
+- 快照目录不含 `wal.log` 与 `LOCK`，可直接 `Tsdb.open(snapDir)`（首次打开会创建空 `wal.log`；若发生提交会改写其 manifest 与 snapshot.json 不再对应）。
+- 快照不是崩溃恢复协议的一部分：manifest 提交点在 `manifest.zts`，快照文件复制期间持有写锁并先完成 flush，因此复制的是提交后的稳定状态。
+
+## 8. 旧版目录迁移（2.0.0 → 3.1.0）
 
 - 2.0.0 的 v1/v2 段、v1 manifest 均可直接打开：v1/v2 段整段解码为 eager 段参与查询；v1 manifest 解析时补 `seq`（取自文件名）与 `spanning=false`。
 - 首次被重写（flush / 删除合并 / compactRange）的分区段升级为 v3；manifest 在下次提交时写为 v2。
-- 3.0.0 为当前 release 版本；1.0.0 目录仍按无 manifest 旧目录路径迁移（扫描旧段 + 全量重放 WAL + 补写 manifest）。
+- 3.1.0 为当前 release 版本（磁盘格式与 3.0.0 相同，仅新增快照与管理能力）；1.0.0 目录仍按无 manifest 旧目录路径迁移（扫描旧段 + 全量重放 WAL + 补写 manifest）。

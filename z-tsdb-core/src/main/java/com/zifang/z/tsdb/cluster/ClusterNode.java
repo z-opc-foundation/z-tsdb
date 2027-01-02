@@ -163,6 +163,96 @@ public final class ClusterNode implements AutoCloseable {
         return search(measurement, field, query, Long.MIN_VALUE, Long.MAX_VALUE);
     }
 
+    // ------------------------------------------------------------------ admin（按 owner 广播）
+
+    /** 按 measurement 路由到全部 owner 并删除时间范围 [from, to) 内的点；任一 owner 失败抛错。 */
+    public void deleteRange(String measurement, long from, long to) {
+        if (measurement == null || measurement.isBlank()) throw new ZTsdbException("measurement 不能为空");
+        if (from >= to) throw new ZTsdbException("deleteRange 需要 from < to");
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("type", "range");
+        req.put("measurement", measurement);
+        req.put("from", from);
+        req.put("to", to);
+        broadcastDelete(measurement, req, owner -> db.deleteRange(measurement, from, to));
+    }
+
+    /** 按 measurement + 精确标签集匹配序列，在所有 owner 上删除该序列。 */
+    public void deleteSeries(String measurement, Map<String, String> exactTags) {
+        if (measurement == null || measurement.isBlank()) throw new ZTsdbException("measurement 不能为空");
+        if (exactTags == null || exactTags.isEmpty()) throw new ZTsdbException("deleteSeries 需要非空标签");
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("type", "series");
+        req.put("measurement", measurement);
+        req.put("tags", exactTags);
+        broadcastDelete(measurement, req, owner -> db.deleteSeries(measurement, exactTags));
+    }
+
+    /** 在所有 owner 上删除整个 measurement。 */
+    public void deleteMeasurement(String measurement) {
+        if (measurement == null || measurement.isBlank()) throw new ZTsdbException("measurement 不能为空");
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("type", "measurement");
+        req.put("measurement", measurement);
+        broadcastDelete(measurement, req, owner -> db.deleteMeasurement(measurement));
+    }
+
+    /**
+     * 在所有 owner 上执行跨分区段合并，返回各 owner 返回的合并点数之和；任一 owner 失败抛错。
+     * 单副本 measurement 时只在该 owner 上执行，其他节点无数据可合并。
+     */
+    public int compactRange(String measurement, long from, long to) {
+        if (measurement == null || measurement.isBlank()) throw new ZTsdbException("measurement 不能为空");
+        if (from >= to) throw new ZTsdbException("compactRange 需要 from < to");
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("measurement", measurement);
+        req.put("from", from);
+        req.put("to", to);
+        String body = Json.stringify(req);
+        List<String> failures = new ArrayList<>();
+        int total = 0;
+        for (String owner : owners(measurement)) {
+            try {
+                if (isSelf(owner)) {
+                    total += db.compactRange(measurement, from, to);
+                } else {
+                    ClusterClient.Response resp = client.post(owner, "/api/v1/compact", body);
+                    if (!resp.ok()) throw new ZTsdbException("HTTP " + resp.status() + ": " + resp.body());
+                    Map<String, Object> rm = Json.parseObject(resp.body());
+                    if (!(rm.get("merged") instanceof Number n)) throw new ZTsdbException("节点响应缺少 merged");
+                    total += n.intValue();
+                }
+            } catch (RuntimeException e) {
+                failures.add(owner + " (" + e.getMessage() + ")");
+            }
+        }
+        if (!failures.isEmpty()) {
+            throw new ZTsdbException("集群合并存在失败副本: " + String.join("; ", failures));
+        }
+        return total;
+    }
+
+    private void broadcastDelete(String measurement, Map<String, Object> req,
+                                 java.util.function.Consumer<String> localAction) {
+        String body = Json.stringify(req);
+        List<String> failures = new ArrayList<>();
+        for (String owner : owners(measurement)) {
+            try {
+                if (isSelf(owner)) {
+                    localAction.accept(owner);
+                } else {
+                    ClusterClient.Response resp = client.post(owner, "/api/v1/delete", body);
+                    if (!resp.ok()) throw new ZTsdbException("HTTP " + resp.status() + ": " + resp.body());
+                }
+            } catch (RuntimeException e) {
+                failures.add(owner + " (" + e.getMessage() + ")");
+            }
+        }
+        if (!failures.isEmpty()) {
+            throw new ZTsdbException("集群删除存在失败副本: " + String.join("; ", failures));
+        }
+    }
+
     private List<RawPoint> readFromOwners(String measurement, long from, long to, Map<String, String> tagFilters,
                                           Map<String, String> match) {
         List<String> owners = owners(measurement);

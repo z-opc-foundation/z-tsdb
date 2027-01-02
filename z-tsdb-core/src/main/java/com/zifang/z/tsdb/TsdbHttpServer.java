@@ -7,6 +7,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
@@ -15,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -31,6 +34,13 @@ import java.util.concurrent.Executors;
  *   <li>POST /api/v1/query_raw   原始点查询</li>
  *   <li>POST /api/v1/query       聚合查询</li>
  *   <li>POST /api/v1/sql         SQL 查询（JSON {"sql":"..."} 或请求体直接为 SQL 文本）</li>
+ *   <li>GET  /api/v1/series?measurement=   列出某 measurement 的标签序列</li>
+ *   <li>GET  /api/v1/tags?measurement=     列出某 measurement 的标签键与每个键的取值</li>
+ *   <li>GET  /api/v1/rollups               列出持久化 rollup 规则</li>
+ *   <li>POST /api/v1/rollup               触发 rollup（{"id":"...","upto":ms}，省略 id 表示全部规则）</li>
+ *   <li>POST /api/v1/delete               删除（type = range / before / series / measurement / retention）</li>
+ *   <li>POST /api/v1/compact              跨分区段合并（measurement 可选，省略则全测量；from/to 可选）</li>
+ *   <li>POST /api/v1/snapshot             生成一致性快照（{"dir":"..."}）</li>
  * </ul>
  */
 public final class TsdbHttpServer implements AutoCloseable {
@@ -67,12 +77,21 @@ public final class TsdbHttpServer implements AutoCloseable {
         server.createContext("/api/v1/query_raw", this::handleQueryRaw);
         server.createContext("/api/v1/query", this::handleQuery);
         server.createContext("/api/v1/sql", this::handleSql);
+        server.createContext("/api/v1/series", this::handleSeries);
+        server.createContext("/api/v1/tags", this::handleTags);
+        server.createContext("/api/v1/rollups", this::handleRollups);
+        server.createContext("/api/v1/rollup", this::handleRollup);
+        server.createContext("/api/v1/delete", this::handleDelete);
+        server.createContext("/api/v1/compact", this::handleCompact);
+        server.createContext("/api/v1/snapshot", this::handleSnapshot);
         server.createContext("/", ex -> {
             if ("GET".equals(ex.getRequestMethod()) && "/".equals(ex.getRequestURI().getPath())) {
                 Map<String, Object> info = new LinkedHashMap<>();
                 info.put("name", "z-tsdb");
                 info.put("endpoints", List.of("/health", "/stats", "/metrics", "/api/v1/measurements",
-                        "/api/v1/write", "/api/v1/query_raw", "/api/v1/query", "/api/v1/sql"));
+                        "/api/v1/write", "/api/v1/query_raw", "/api/v1/query", "/api/v1/sql",
+                        "/api/v1/series", "/api/v1/tags", "/api/v1/rollups", "/api/v1/rollup",
+                        "/api/v1/delete", "/api/v1/compact", "/api/v1/snapshot"));
                 respond(ex, 200, Json.stringify(info));
             } else {
                 respondError(ex, 404, "未找到路径: " + ex.getRequestURI().getPath());
@@ -310,6 +329,204 @@ public final class TsdbHttpServer implements AutoCloseable {
         } catch (Exception e) {
             respondException(ex, e);
         }
+    }
+
+    private void handleSeries(HttpExchange ex) throws IOException {
+        try {
+            if (!"GET".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 GET");
+                return;
+            }
+            String measurement = queryParams(ex).get("measurement");
+            if (measurement == null || measurement.isBlank()) throw new ZTsdbException("缺少参数: measurement");
+            Set<Map<String, String>> all = db.series(measurement);
+            List<Map<String, Object>> out = new ArrayList<>(all.size());
+            for (Map<String, String> tags : all) {
+                Map<String, Object> sm = new LinkedHashMap<>();
+                sm.put("tags", tags);
+                out.add(sm);
+            }
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("measurement", measurement);
+            resp.put("count", out.size());
+            resp.put("series", out);
+            respond(ex, 200, Json.stringify(resp));
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private void handleTags(HttpExchange ex) throws IOException {
+        try {
+            if (!"GET".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 GET");
+                return;
+            }
+            String measurement = queryParams(ex).get("measurement");
+            if (measurement == null || measurement.isBlank()) throw new ZTsdbException("缺少参数: measurement");
+            List<String> keys = new ArrayList<>(new java.util.TreeSet<>(db.tagKeys(measurement)));
+            Map<String, Object> values = new LinkedHashMap<>();
+            for (String key : keys) {
+                values.put(key, new ArrayList<>(new java.util.TreeSet<>(db.tagValues(measurement, key))));
+            }
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("measurement", measurement);
+            resp.put("keys", keys);
+            resp.put("values", values);
+            respond(ex, 200, Json.stringify(resp));
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private void handleRollups(HttpExchange ex) throws IOException {
+        try {
+            if (!"GET".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 GET");
+                return;
+            }
+            List<Map<String, Object>> rules = new ArrayList<>();
+            for (RollupRule r : db.rollupRules()) rules.add(ruleToMap(r));
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("rules", rules);
+            respond(ex, 200, Json.stringify(resp));
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private void handleRollup(HttpExchange ex) throws IOException {
+        try {
+            if (!"POST".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 POST");
+                return;
+            }
+            String body = readBody(ex).trim();
+            Map<String, Object> req = body.isEmpty() ? Map.of() : Json.parseObject(body);
+            long upto = req.get("upto") != null ? asLong(req.get("upto"), "upto") : System.currentTimeMillis();
+            int produced;
+            if (req.get("id") != null && !String.valueOf(req.get("id")).isBlank()) {
+                produced = db.runRollup(String.valueOf(req.get("id")), upto);
+            } else {
+                produced = db.runRollups(upto);
+            }
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("produced", produced);
+            resp.put("upto", upto);
+            respond(ex, 200, Json.stringify(resp));
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private void handleDelete(HttpExchange ex) throws IOException {
+        try {
+            if (!"POST".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 POST");
+                return;
+            }
+            Map<String, Object> req = Json.parseObject(readBody(ex));
+            String type = requiredString(req, "type").toLowerCase(Locale.ROOT);
+            switch (type) {
+                case "range" -> {
+                    String m = requiredString(req, "measurement");
+                    long from = asLong(req.get("from"), "from");
+                    long to = asLong(req.get("to"), "to");
+                    db.deleteRange(m, from, to);
+                }
+                case "before" -> db.deleteBefore(asLong(req.get("cutoff"), "cutoff"));
+                case "series" -> {
+                    String m = requiredString(req, "measurement");
+                    if (!(req.get("tags") instanceof Map<?, ?> tm) || tm.isEmpty()) {
+                        throw new ZTsdbException("type=series 需要非空 tags 对象");
+                    }
+                    Map<String, String> tags = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> e : tm.entrySet()) tags.put(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+                    db.deleteSeries(m, tags);
+                }
+                case "measurement" -> db.deleteMeasurement(requiredString(req, "measurement"));
+                case "retention" -> {
+                    long now = req.get("cutoff") != null ? asLong(req.get("cutoff"), "cutoff")
+                            : System.currentTimeMillis();
+                    db.applyRetention(now);
+                }
+                default -> throw new ZTsdbException("未知删除类型: " + type);
+            }
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("deleted", true);
+            resp.put("type", type);
+            respond(ex, 200, Json.stringify(resp));
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private void handleCompact(HttpExchange ex) throws IOException {
+        try {
+            if (!"POST".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 POST");
+                return;
+            }
+            String body = readBody(ex).trim();
+            Map<String, Object> req = body.isEmpty() ? Map.of() : Json.parseObject(body);
+            long from = req.get("from") != null ? asLong(req.get("from"), "from") : Long.MIN_VALUE;
+            long to = req.get("to") != null ? asLong(req.get("to"), "to") : Long.MAX_VALUE;
+            if (from >= to) throw new ZTsdbException("compact 需要 from < to");
+            int merged;
+            if (req.get("measurement") != null && !String.valueOf(req.get("measurement")).isBlank()) {
+                merged = db.compactRange(String.valueOf(req.get("measurement")), from, to);
+            } else {
+                merged = 0;
+                for (String m : new ArrayList<>(db.measurements())) merged += db.compactRange(m, from, to);
+            }
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("merged", merged);
+            respond(ex, 200, Json.stringify(resp));
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private void handleSnapshot(HttpExchange ex) throws IOException {
+        try {
+            if (!"POST".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 POST");
+                return;
+            }
+            Map<String, Object> req = Json.parseObject(readBody(ex));
+            String dir = requiredString(req, "dir");
+            SnapshotInfo info = db.snapshot(Path.of(dir));
+            respond(ex, 200, Json.stringify(info.toMap()));
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private static Map<String, Object> ruleToMap(RollupRule r) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", r.id());
+        m.put("source", r.source());
+        m.put("target", r.target());
+        m.put("field", r.field());
+        m.put("agg", r.agg().name());
+        m.put("interval", r.intervalMillis());
+        m.put("quantile", r.quantile());
+        m.put("watermark", r.watermark());
+        return m;
+    }
+
+    private static Map<String, String> queryParams(HttpExchange ex) {
+        Map<String, String> out = new LinkedHashMap<>();
+        String raw = ex.getRequestURI().getRawQuery();
+        if (raw == null || raw.isEmpty()) return out;
+        for (String pair : raw.split("&")) {
+            if (pair.isEmpty()) continue;
+            int eq = pair.indexOf('=');
+            String k = eq < 0 ? pair : pair.substring(0, eq);
+            String v = eq < 0 ? "" : pair.substring(eq + 1);
+            out.put(URLDecoder.decode(k, StandardCharsets.UTF_8), URLDecoder.decode(v, StandardCharsets.UTF_8));
+        }
+        return out;
     }
 
     // ------------------------------------------------------------------ parse helpers

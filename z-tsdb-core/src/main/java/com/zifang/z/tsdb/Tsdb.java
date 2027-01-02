@@ -8,6 +8,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -2019,6 +2021,150 @@ public final class Tsdb implements AutoCloseable {
 
     public long partitionMillis() {
         return partitionMillis;
+    }
+
+    // ------------------------------------------------------------------ snapshot / verify
+
+    /**
+     * 生成数据目录的一致性快照：写锁内先 flush 全部内存点，再把 manifest、生效段文件与 rollups.json
+     * 复制到 targetDir，并写出带 SHA-256 校验清单的 snapshot.json。targetDir 必须不存在或为空目录。
+     * 快照目录可直接用 {@link #open(Path)} 打开，也可先 {@link #verifySnapshot(Path)} 校验完整性。
+     */
+    public SnapshotInfo snapshot(Path targetDir) {
+        if (targetDir == null) throw new ZTsdbException("快照目录不能为空");
+        Lock lock = rw.writeLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            if (storage.inMemory()) throw new ZTsdbException("内存库不支持快照");
+            flushInternal(null);
+            if (Files.exists(targetDir)) {
+                if (!Files.isDirectory(targetDir)) throw new ZTsdbException("快照目标不是目录: " + targetDir);
+                try (var s = Files.list(targetDir)) {
+                    if (s.findAny().isPresent()) throw new ZTsdbException("快照目标目录必须为空: " + targetDir);
+                }
+            } else {
+                Files.createDirectories(targetDir);
+            }
+            Path segOut = Files.createDirectories(targetDir.resolve("segments"));
+            List<SnapshotInfo.FileEntry> entries = new ArrayList<>();
+            copyForSnapshot(storageDir.resolve("manifest.zts"), targetDir.resolve("manifest.zts"),
+                    "manifest.zts", entries);
+            int segCount = 0;
+            if (manifest != null) {
+                for (TsStorage.SegmentMeta meta : manifest.segments()) {
+                    String name = meta.fileName();
+                    copyForSnapshot(storageDir.resolve("segments").resolve(name), segOut.resolve(name),
+                            "segments/" + name, entries);
+                    segCount++;
+                }
+            }
+            Path rollupFile = storageDir.resolve(ROLLUPS_FILE);
+            if (Files.exists(rollupFile)) {
+                copyForSnapshot(rollupFile, targetDir.resolve(ROLLUPS_FILE), ROLLUPS_FILE, entries);
+            }
+            long total = 0;
+            for (SnapshotInfo.FileEntry e : entries) total += e.size();
+            String manifestSha = entries.get(0).sha256();
+            long createdAt = System.currentTimeMillis();
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("version", SnapshotInfo.FORMAT_VERSION);
+            meta.put("created_at", createdAt);
+            meta.put("segment_count", segCount);
+            meta.put("total_bytes", total);
+            meta.put("manifest_sha256", manifestSha);
+            List<Map<String, Object>> fileList = new ArrayList<>(entries.size());
+            for (SnapshotInfo.FileEntry e : entries) fileList.add(e.toMap());
+            meta.put("files", fileList);
+            Path tmp = targetDir.resolve(SnapshotInfo.INFO_FILE + ".tmp");
+            Files.writeString(tmp, Json.stringify(meta), StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+            Files.move(tmp, targetDir.resolve(SnapshotInfo.INFO_FILE),
+                    StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            return new SnapshotInfo(targetDir, createdAt, segCount, total, manifestSha, entries);
+        } catch (IOException e) {
+            throw new ZTsdbException("生成快照失败: " + e.getMessage(), e);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static void copyForSnapshot(Path src, Path dst, String relName, List<SnapshotInfo.FileEntry> out)
+            throws IOException {
+        if (!Files.isRegularFile(src)) throw new ZTsdbException("快照源文件缺失: " + src);
+        Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
+        out.add(new SnapshotInfo.FileEntry(relName, Files.size(dst), sha256Hex(dst)));
+    }
+
+    /**
+     * 校验快照目录：读取 snapshot.json，逐文件核对大小与 SHA-256，并确认 manifest 哈希与记录一致。
+     * 校验失败抛 {@link ZTsdbException}，成功返回快照元数据。
+     */
+    public static SnapshotInfo verifySnapshot(Path snapshotDir) {
+        if (snapshotDir == null) throw new ZTsdbException("快照目录不能为空");
+        Path infoPath = snapshotDir.resolve(SnapshotInfo.INFO_FILE);
+        if (!Files.isRegularFile(infoPath)) throw new ZTsdbException("快照缺少 " + SnapshotInfo.INFO_FILE);
+        try {
+            Map<String, Object> meta = Json.parseObject(Files.readString(infoPath, StandardCharsets.UTF_8));
+            Object ver = meta.get("version");
+            if (!(ver instanceof Number n) || n.intValue() != SnapshotInfo.FORMAT_VERSION) {
+                throw new ZTsdbException("不支持快照元数据版本: " + ver);
+            }
+            if (!(meta.get("files") instanceof List<?> rawFiles) || rawFiles.isEmpty()) {
+                throw new ZTsdbException("快照元数据缺少文件清单");
+            }
+            Path root = snapshotDir.toAbsolutePath().normalize();
+            List<SnapshotInfo.FileEntry> entries = new ArrayList<>();
+            long total = 0;
+            for (Object o : rawFiles) {
+                if (!(o instanceof Map<?, ?> fm)) throw new ZTsdbException("快照文件清单项非法");
+                String rel = fm.get("path") == null ? null : String.valueOf(fm.get("path"));
+                if (rel == null || rel.isBlank() || rel.startsWith("/") || rel.contains("\\")) {
+                    throw new ZTsdbException("快照文件路径非法: " + rel);
+                }
+                Path file = root.resolve(rel).normalize();
+                if (!file.startsWith(root) || !Files.isRegularFile(file)) {
+                    throw new ZTsdbException("快照文件缺失或越界: " + rel);
+                }
+                long size = ((Number) fm.get("size")).longValue();
+                long actualSize = Files.size(file);
+                if (actualSize != size) {
+                    throw new ZTsdbException("快照文件大小不匹配: " + rel + " 期望 " + size + " 实际 " + actualSize);
+                }
+                String sha = String.valueOf(fm.get("sha256"));
+                String actualSha = sha256Hex(file);
+                if (!actualSha.equalsIgnoreCase(sha)) {
+                    throw new ZTsdbException("快照文件校验和不匹配: " + rel);
+                }
+                entries.add(new SnapshotInfo.FileEntry(rel, size, actualSha));
+                total += size;
+            }
+            String manifestSha = entries.stream().filter(e -> e.path().equals("manifest.zts"))
+                    .map(SnapshotInfo.FileEntry::sha256).findFirst()
+                    .orElseThrow(() -> new ZTsdbException("快照缺少 manifest.zts"));
+            if (!manifestSha.equalsIgnoreCase(String.valueOf(meta.get("manifest_sha256")))) {
+                throw new ZTsdbException("快照 manifest 哈希与元数据不一致");
+            }
+            long createdAt = meta.get("created_at") instanceof Number createdNum ? createdNum.longValue() : 0L;
+            int segCount = meta.get("segment_count") instanceof Number segNum ? segNum.intValue() : 0;
+            return new SnapshotInfo(snapshotDir, createdAt, segCount, total, manifestSha, entries);
+        } catch (IOException | NumberFormatException e) {
+            throw new ZTsdbException("校验快照失败: " + e.getMessage(), e);
+        }
+    }
+
+    private static String sha256Hex(Path file) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (var in = Files.newInputStream(file)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            }
+            return HexFormat.of().formatHex(md.digest());
+        } catch (Exception e) {
+            throw new ZTsdbException("计算 SHA-256 失败: " + file, e);
+        }
     }
 
     private void ensureOpen() {

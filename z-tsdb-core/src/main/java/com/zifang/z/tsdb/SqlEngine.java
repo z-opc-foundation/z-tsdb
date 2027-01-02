@@ -25,7 +25,8 @@ import java.util.regex.Pattern;
  * FROM measurement
  * [WHERE 条件]
  * [GROUP BY time(interval) [, tag...] | tag...]
- * [ORDER BY 列 [ASC|DESC]]
+ * [HAVING 聚合条件]
+ * [ORDER BY 列 [ASC|DESC][, ...]]
  * [LIMIT n [OFFSET m]]
  * </pre>
  *
@@ -240,10 +241,87 @@ final class SqlEngine {
     private record SelectItem(String name, String alias, boolean star, AggCall agg) {
     }
 
-    private record OrderBy(String column, boolean desc) {
+    private record OrderItem(String column, boolean desc) {
+    }
+
+    private record OrderBy(List<OrderItem> items) {
     }
 
     private record GroupSpec(Long timeIntervalMillis, List<String> tags) {
+    }
+
+    private sealed interface Having permits HavingAnd, HavingOr, HavingNot, HavingCmp {
+        boolean test(GroupAcc acc, Map<String, Object> rowByCol, List<AggCall> selectedAggs, long now);
+    }
+
+    private record HavingAnd(Having left, Having right) implements Having {
+        @Override
+        public boolean test(GroupAcc acc, Map<String, Object> rowByCol, List<AggCall> selectedAggs, long now) {
+            return left.test(acc, rowByCol, selectedAggs, now) && right.test(acc, rowByCol, selectedAggs, now);
+        }
+    }
+
+    private record HavingOr(Having left, Having right) implements Having {
+        @Override
+        public boolean test(GroupAcc acc, Map<String, Object> rowByCol, List<AggCall> selectedAggs, long now) {
+            return left.test(acc, rowByCol, selectedAggs, now) || right.test(acc, rowByCol, selectedAggs, now);
+        }
+    }
+
+    private record HavingNot(Having inner) implements Having {
+        @Override
+        public boolean test(GroupAcc acc, Map<String, Object> rowByCol, List<AggCall> selectedAggs, long now) {
+            return !inner.test(acc, rowByCol, selectedAggs, now);
+        }
+    }
+
+    private sealed interface HavingTerm permits AliasTerm, AggTerm {
+    }
+
+    private record AliasTerm(String name) implements HavingTerm {
+    }
+
+    private record AggTerm(AggCall call) implements HavingTerm {
+    }
+
+    private record HavingCmp(HavingTerm term, CmpOp op, ValueExpr right, Pattern pattern) implements Having {
+        @Override
+        public boolean test(GroupAcc acc, Map<String, Object> rowByCol, List<AggCall> selectedAggs, long now) {
+            Object left;
+            if (term instanceof AliasTerm at) {
+                if (!rowByCol.containsKey(at.name())) throw new ZTsdbException("HAVING 未知列: " + at.name());
+                left = rowByCol.get(at.name());
+            } else if (term instanceof AggTerm ag) {
+                AggCall c = ag.call();
+                int idx = -1;
+                for (int i = 0; i < selectedAggs.size(); i++) {
+                    AggCall s = selectedAggs.get(i);
+                    if (s.kind() == c.kind() && Objects.equals(s.field(), c.field())
+                            && (c.kind() != AggKind.QUANTILE || Double.compare(s.quantile(), c.quantile()) == 0)) {
+                        idx = i;
+                        break;
+                    }
+                }
+                if (idx < 0) throw new ZTsdbException("HAVING 中的聚合必须出现在 SELECT 列表中: " + c.kind()
+                        + "(" + (c.field() == null ? "*" : c.field()) + ")");
+                if (c.kind() == AggKind.COUNT) {
+                    left = acc.counts[idx];
+                } else {
+                    List<Tsdb.Sample> samples = acc.samples.get(idx);
+                    left = samples.isEmpty() ? null : Tsdb.aggregate(c.toTsQueryAgg(), c.quantile(), 0L, samples).value();
+                }
+            } else {
+                throw new ZTsdbException("HAVING 条件非法");
+            }
+            Object rv = right.eval(now);
+            return switch (op) {
+                case REGEX -> left != null && pattern.matcher(String.valueOf(left)).matches();
+                case NOT_REGEX -> left == null || !pattern.matcher(String.valueOf(left)).matches();
+                case EQ -> left != null && CmpExpr.equalValues(left, rv);
+                case NEQ -> left == null || !CmpExpr.equalValues(left, rv);
+                default -> left != null && CmpExpr.compareOrdered(left, rv, op);
+            };
+        }
     }
 
     private sealed interface ValueExpr permits Literal, NowMinus {
@@ -400,11 +478,12 @@ final class SqlEngine {
     // ------------------------------------------------------------------ parser
 
     private record SelectStmt(List<SelectItem> items, String measurement, Expr where, GroupSpec group,
-                              OrderBy order, int limit, int offset) {
+                              Having having, OrderBy order, int limit, int offset) {
         SqlResult execute(Tsdb db, long now) {
             MeasurementSchema schema = db.schemaForSql(measurement);
             boolean aggregate = items.stream().anyMatch(it -> it.agg() != null);
             if (aggregate) return executeAggregate(db, schema, now);
+            if (having != null) throw new ZTsdbException("HAVING 仅用于聚合查询");
             return executeRaw(db, schema, now);
         }
 
@@ -520,13 +599,21 @@ final class SqlEngine {
                 rows.add(row);
             }
             OrderBy effectiveOrder = order;
-            if (effectiveOrder != null && !columns.contains(effectiveOrder.column()) && !hasStar) {
-                for (int i = 0; i < items.size(); i++) {
-                    if (items.get(i).name().equals(effectiveOrder.column())) {
-                        effectiveOrder = new OrderBy(columns.get(1 + i), effectiveOrder.desc());
-                        break;
+            if (effectiveOrder != null && !hasStar) {
+                List<OrderItem> mapped = new ArrayList<>(effectiveOrder.items().size());
+                for (OrderItem oi : effectiveOrder.items()) {
+                    OrderItem mo = oi;
+                    if (!columns.contains(oi.column())) {
+                        for (int i = 0; i < items.size(); i++) {
+                            if (items.get(i).name().equals(oi.column())) {
+                                mo = new OrderItem(columns.get(1 + i), oi.desc());
+                                break;
+                            }
+                        }
                     }
+                    mapped.add(mo);
                 }
+                effectiveOrder = new OrderBy(mapped);
             }
             sortRows(rows, columns, effectiveOrder, true);
             rows = sliceRows(rows, limit, offset);
@@ -618,6 +705,11 @@ final class SqlEngine {
                         }
                     }
                 }
+                if (having != null) {
+                    Map<String, Object> rowByCol = new LinkedHashMap<>();
+                    for (int i = 0; i < columns.size(); i++) rowByCol.put(columns.get(i), row.get(i));
+                    if (!having.test(acc, rowByCol, aggs, now)) continue;
+                }
                 rows.add(row);
             }
             sortRows(rows, columns, order, false);
@@ -659,16 +751,22 @@ final class SqlEngine {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void sortRows(List<List<Object>> rows, List<String> columns, OrderBy order, boolean defaultTimeAsc) {
         if (order != null) {
-            int idx = columns.indexOf(order.column());
-            if (idx < 0) {
-                // 允许按原始列名排序（别名与源列名不同）
-                idx = findColumnIndex(columns, order.column());
+            List<Integer> cols = new ArrayList<>(order.items().size());
+            List<Boolean> descs = new ArrayList<>(order.items().size());
+            for (OrderItem oi : order.items()) {
+                int idx = columns.indexOf(oi.column());
+                if (idx < 0) idx = findColumnIndex(columns, oi.column());
+                if (idx < 0) throw new ZTsdbException("ORDER BY 列不存在: " + oi.column());
+                cols.add(idx);
+                descs.add(oi.desc());
             }
-            if (idx < 0) throw new ZTsdbException("ORDER BY 列不存在: " + order.column());
-            final int col = idx;
-            Comparator<List<Object>> cmp = (a, b) -> compareCell(a.get(col), b.get(col));
-            if (order.desc()) cmp = cmp.reversed();
-            rows.sort(cmp);
+            rows.sort((a, b) -> {
+                for (int i = 0; i < cols.size(); i++) {
+                    int c = compareCell(a.get(cols.get(i)), b.get(cols.get(i)));
+                    if (c != 0) return descs.get(i) ? -c : c;
+                }
+                return 0;
+            });
             return;
         }
         if (defaultTimeAsc && !rows.isEmpty() && columns.get(0).equals("time")) {
@@ -791,14 +889,20 @@ final class SqlEngine {
                 } while (matchSymbol(","));
                 group = new GroupSpec(timeInterval, tags);
             }
+            Having having = null;
+            if (matchKeyword("HAVING")) having = parseHaving();
             OrderBy order = null;
             if (matchKeyword("ORDER")) {
                 expectKeyword("BY");
-                String col = expectIdent();
-                boolean desc = false;
-                if (matchKeyword("DESC")) desc = true;
-                else matchKeyword("ASC");
-                order = new OrderBy(col, desc);
+                List<OrderItem> orderItems = new ArrayList<>();
+                do {
+                    String col = expectIdent();
+                    boolean desc = false;
+                    if (matchKeyword("DESC")) desc = true;
+                    else matchKeyword("ASC");
+                    orderItems.add(new OrderItem(col, desc));
+                } while (matchSymbol(","));
+                order = new OrderBy(orderItems);
             }
             int limit = 0;
             int offset = 0;
@@ -840,7 +944,68 @@ final class SqlEngine {
             if (peek().type() != TokenType.EOF) {
                 throw new ZTsdbException("SQL 尾部存在多余内容: '" + peek().text() + "'");
             }
-            return new SelectStmt(items, measurement, where, group, order, limit, offset);
+            return new SelectStmt(items, measurement, where, group, having, order, limit, offset);
+        }
+
+        private Having parseHaving() {
+            Having left = parseHavingAnd();
+            while (matchKeyword("OR")) left = new HavingOr(left, parseHavingAnd());
+            return left;
+        }
+
+        private Having parseHavingAnd() {
+            Having left = parseHavingNot();
+            while (matchKeyword("AND")) left = new HavingAnd(left, parseHavingNot());
+            return left;
+        }
+
+        private Having parseHavingNot() {
+            if (matchKeyword("NOT")) return new HavingNot(parseHavingNot());
+            return parseHavingPrimary();
+        }
+
+        private Having parseHavingPrimary() {
+            if (matchSymbol("(")) {
+                Having inner = parseHaving();
+                expectSymbol(")");
+                return inner;
+            }
+            Token t = peek();
+            if (t.type() != TokenType.IDENT) throw new ZTsdbException("HAVING 语法错误：'" + t.text() + "'");
+            HavingTerm term;
+            if (peek(1).type() == TokenType.SYMBOL && peek(1).text().equals("(")) {
+                term = new AggTerm(parseAggFunction());
+            } else {
+                pos++;
+                term = new AliasTerm(t.text());
+            }
+            Token opTok = next();
+            if (opTok.type() != TokenType.SYMBOL) {
+                throw new ZTsdbException("HAVING 语法错误：期望比较运算符，实际 '" + opTok.text() + "'");
+            }
+            CmpOp op = switch (opTok.text()) {
+                case "=" -> CmpOp.EQ;
+                case "!=", "<>" -> CmpOp.NEQ;
+                case "<" -> CmpOp.LT;
+                case "<=" -> CmpOp.LTE;
+                case ">" -> CmpOp.GT;
+                case ">=" -> CmpOp.GTE;
+                case "=~" -> CmpOp.REGEX;
+                case "!~" -> CmpOp.NOT_REGEX;
+                default -> throw new ZTsdbException("HAVING 未知比较运算符: " + opTok.text());
+            };
+            ValueExpr right = parseValueExpr();
+            Pattern pattern = null;
+            if (op == CmpOp.REGEX || op == CmpOp.NOT_REGEX) {
+                Object rv = right.eval(now);
+                if (!(rv instanceof String ps)) throw new ZTsdbException("正则匹配右侧需要字符串");
+                try {
+                    pattern = Pattern.compile(ps);
+                } catch (Exception ex) {
+                    throw new ZTsdbException("正则表达式非法: " + ps);
+                }
+            }
+            return new HavingCmp(term, op, right, pattern);
         }
 
         private SelectItem parseSelectItem() {
@@ -850,51 +1015,59 @@ final class SqlEngine {
             Token t = peek();
             if (t.type() != TokenType.IDENT) throw new ZTsdbException("SELECT 列非法: '" + t.text() + "'");
             if (peek(1).type() == TokenType.SYMBOL && peek(1).text().equals("(")) {
-                String fn = t.text().toLowerCase(Locale.ROOT);
-                pos += 2; // name (
-                AggKind kind = switch (fn) {
-                    case "count" -> AggKind.COUNT;
-                    case "sum" -> AggKind.SUM;
-                    case "avg" -> AggKind.AVG;
-                    case "min" -> AggKind.MIN;
-                    case "max" -> AggKind.MAX;
-                    case "first" -> AggKind.FIRST;
-                    case "last" -> AggKind.LAST;
-                    case "range" -> AggKind.RANGE;
-                    case "stddev" -> AggKind.STDDEV;
-                    case "median" -> AggKind.MEDIAN;
-                    case "quantile" -> AggKind.QUANTILE;
-                    case "increase" -> AggKind.INCREASE;
-                    case "rate" -> AggKind.RATE;
-                    case "derivative" -> AggKind.DERIVATIVE;
-                    default -> throw new ZTsdbException("未知聚合函数: " + t.text());
-                };
-                String field = null;
-                double quantile = 0.5;
-                if (kind == AggKind.COUNT && matchSymbol("*")) {
-                    field = null;
-                } else {
-                    field = expectIdent();
-                }
-                if (kind == AggKind.QUANTILE) {
-                    expectSymbol(",");
-                    Token q = peek();
-                    if (q.type() != TokenType.NUMBER || !(q.value() instanceof Number)) {
-                        throw new ZTsdbException("quantile 需要数字分位点");
-                    }
-                    pos++;
-                    quantile = ((Number) q.value()).doubleValue();
-                    if (quantile < 0 || quantile > 1) throw new ZTsdbException("quantile 分位点需在 [0,1]");
-                }
-                expectSymbol(")");
-                String alias = kind.name().toLowerCase(Locale.ROOT) + "(" + (field == null ? "*" : field) + ")";
+                AggCall base = parseAggFunction();
+                String alias = base.alias();
                 if (matchKeyword("AS")) alias = expectIdent();
-                return new SelectItem(alias, alias, false, new AggCall(kind, field, quantile, alias));
+                return new SelectItem(alias, alias, false, new AggCall(base.kind(), base.field(), base.quantile(), alias));
             }
             String name = expectIdent();
             String alias = name;
             if (matchKeyword("AS")) alias = expectIdent();
             return new SelectItem(name, alias, false, null);
+        }
+
+        private AggCall parseAggFunction() {
+            Token t = peek();
+            if (t.type() != TokenType.IDENT) throw new ZTsdbException("聚合函数非法: '" + t.text() + "'");
+            String fn = t.text().toLowerCase(Locale.ROOT);
+            pos += 2; // name (
+            AggKind kind = switch (fn) {
+                case "count" -> AggKind.COUNT;
+                case "sum" -> AggKind.SUM;
+                case "avg" -> AggKind.AVG;
+                case "min" -> AggKind.MIN;
+                case "max" -> AggKind.MAX;
+                case "first" -> AggKind.FIRST;
+                case "last" -> AggKind.LAST;
+                case "range" -> AggKind.RANGE;
+                case "stddev" -> AggKind.STDDEV;
+                case "median" -> AggKind.MEDIAN;
+                case "quantile" -> AggKind.QUANTILE;
+                case "increase" -> AggKind.INCREASE;
+                case "rate" -> AggKind.RATE;
+                case "derivative" -> AggKind.DERIVATIVE;
+                default -> throw new ZTsdbException("未知聚合函数: " + t.text());
+            };
+            String field = null;
+            double quantile = 0.5;
+            if (kind == AggKind.COUNT && matchSymbol("*")) {
+                field = null;
+            } else {
+                field = expectIdent();
+            }
+            if (kind == AggKind.QUANTILE) {
+                expectSymbol(",");
+                Token q = peek();
+                if (q.type() != TokenType.NUMBER || !(q.value() instanceof Number)) {
+                    throw new ZTsdbException("quantile 需要数字分位点");
+                }
+                pos++;
+                quantile = ((Number) q.value()).doubleValue();
+                if (quantile < 0 || quantile > 1) throw new ZTsdbException("quantile 分位点需在 [0,1]");
+            }
+            expectSymbol(")");
+            String alias = kind.name().toLowerCase(Locale.ROOT) + "(" + (field == null ? "*" : field) + ")";
+            return new AggCall(kind, field, quantile, alias);
         }
 
         Expr parseOrExpr() {
