@@ -10,6 +10,7 @@ package com.zifang.z.tsdb;
  *   <li><b>maxMemoryPoints / maxWalBytes</b>：超过任一阈值（&gt; 0 时生效）自动 flush。</li>
  *   <li><b>retentionMillis</b>：保留期（&lt; 0 表示沿用目录内既有配置；0 表示不清理）。</li>
  *   <li><b>backgroundCompactionMillis</b>：后台维护周期（&gt; 0 开启，默认 0 关闭）。</li>
+ *   <li><b>backgroundRollup</b>：后台维护时是否自动推进所有 rollup 规则（默认 false，需配合后台维护周期开启）。</li>
  *   <li><b>blockCacheBlocks</b>：v3 段块 LRU 缓存容量（默认 256 块；0 关闭缓存）。</li>
  * </ul>
  */
@@ -23,6 +24,7 @@ public final class TsdbOptions {
     private final long maxWalBytes;
     private final long retentionMillis;
     private final long backgroundCompactionMillis;
+    private final boolean backgroundRollup;
     private final int blockCacheBlocks;
 
     private TsdbOptions(Builder b) {
@@ -35,6 +37,7 @@ public final class TsdbOptions {
         this.maxWalBytes = b.maxWalBytes;
         this.retentionMillis = b.retentionMillis;
         this.backgroundCompactionMillis = b.backgroundCompactionMillis;
+        this.backgroundRollup = b.backgroundRollup;
         this.blockCacheBlocks = b.blockCacheBlocks;
         if (!inMemory && dir == null) throw new ZTsdbException("磁盘模式必须指定数据目录");
         if (partitionMillis < 0) throw new ZTsdbException("partitionMillis 不能为负数");
@@ -95,6 +98,10 @@ public final class TsdbOptions {
         return backgroundCompactionMillis;
     }
 
+    public boolean backgroundRollup() {
+        return backgroundRollup;
+    }
+
     public int blockCacheBlocks() {
         return blockCacheBlocks;
     }
@@ -109,6 +116,7 @@ public final class TsdbOptions {
         private long maxWalBytes;
         private long retentionMillis = -1;
         private long backgroundCompactionMillis;
+        private boolean backgroundRollup;
         private int blockCacheBlocks = 256;
 
         private Builder() {
@@ -147,6 +155,12 @@ public final class TsdbOptions {
         /** 后台维护线程周期（毫秒）：周期执行 flush 脏内存 + retention 清理；0 表示关闭（默认）。 */
         public Builder backgroundCompactionMillis(long millis) {
             this.backgroundCompactionMillis = millis;
+            return this;
+        }
+
+        /** 后台维护线程每轮自动推进全部 rollup 规则（默认 false；需要同时开启 backgroundCompactionMillis）。 */
+        public Builder backgroundRollup(boolean enabled) {
+            this.backgroundRollup = enabled;
             return this;
         }
 

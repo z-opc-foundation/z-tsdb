@@ -26,9 +26,11 @@ import java.util.concurrent.Executors;
  *
  * <p>端点：</p>
  * <ul>
+ *   <li>GET  /dashboard          内置可观测性前端控制台（单页 HTML，零外部依赖）</li>
  *   <li>GET  /health</li>
  *   <li>GET  /stats</li>
  *   <li>GET  /metrics （Prometheus 文本格式）</li>
+ *   <li>GET  /api/v1/overview     前端总览：统计 + 指标 + 慢操作 + measurement 列表 + rollup 规则</li>
  *   <li>GET  /api/v1/measurements</li>
  *   <li>POST /api/v1/write       写入点（单点 / 批量 / 数组）</li>
  *   <li>POST /api/v1/query_raw   原始点查询</li>
@@ -45,10 +47,13 @@ import java.util.concurrent.Executors;
  */
 public final class TsdbHttpServer implements AutoCloseable {
     private static final int MAX_BODY_BYTES = 32 * 1024 * 1024;
+    public static final String VERSION = "3.2.0";
+    private static final String DASHBOARD_RESOURCE = "/com/zifang/z/tsdb/dashboard.html";
 
     private final Tsdb db;
     private final HttpServer server;
     private final ExecutorService executor;
+    private final byte[] dashboardHtml;
     private volatile boolean started;
     private volatile boolean closed;
 
@@ -59,6 +64,7 @@ public final class TsdbHttpServer implements AutoCloseable {
     public TsdbHttpServer(Tsdb db, String host, int port) {
         if (db == null) throw new ZTsdbException("db 不能为空");
         this.db = db;
+        this.dashboardHtml = loadDashboard();
         try {
             this.server = HttpServer.create(new InetSocketAddress(host, port), 0);
         } catch (IOException e) {
@@ -69,7 +75,9 @@ public final class TsdbHttpServer implements AutoCloseable {
             t.setDaemon(true);
             return t;
         });
+        server.createContext("/dashboard", this::handleDashboard);
         server.createContext("/health", ex -> handle(ex, () -> Map.of("status", "ok")));
+        server.createContext("/api/v1/overview", this::handleOverview);
         server.createContext("/stats", ex -> handle(ex, db::metricsSnapshot));
         server.createContext("/metrics", this::handleMetrics);
         server.createContext("/api/v1/measurements", ex -> handle(ex, () -> Map.of("measurements", db.measurements())));
@@ -88,7 +96,9 @@ public final class TsdbHttpServer implements AutoCloseable {
             if ("GET".equals(ex.getRequestMethod()) && "/".equals(ex.getRequestURI().getPath())) {
                 Map<String, Object> info = new LinkedHashMap<>();
                 info.put("name", "z-tsdb");
-                info.put("endpoints", List.of("/health", "/stats", "/metrics", "/api/v1/measurements",
+                info.put("version", VERSION);
+                info.put("dashboard", "/dashboard");
+                info.put("endpoints", List.of("/dashboard", "/health", "/stats", "/metrics", "/api/v1/overview", "/api/v1/measurements",
                         "/api/v1/write", "/api/v1/query_raw", "/api/v1/query", "/api/v1/sql",
                         "/api/v1/series", "/api/v1/tags", "/api/v1/rollups", "/api/v1/rollup",
                         "/api/v1/delete", "/api/v1/compact", "/api/v1/snapshot"));
@@ -155,6 +165,90 @@ public final class TsdbHttpServer implements AutoCloseable {
         } catch (Exception e) {
             respondException(ex, e);
         }
+    }
+
+    private void handleDashboard(HttpExchange ex) throws IOException {
+        try {
+            if (!"GET".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 GET");
+                return;
+            }
+            ex.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
+            ex.getResponseHeaders().set("Cache-Control", "no-cache");
+            ex.sendResponseHeaders(200, dashboardHtml.length);
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write(dashboardHtml);
+            }
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private void handleOverview(HttpExchange ex) throws IOException {
+        try {
+            if (!"GET".equals(ex.getRequestMethod())) {
+                respondError(ex, 405, "仅支持 GET");
+                return;
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("name", "z-tsdb");
+            out.put("version", VERSION);
+            out.put("now", System.currentTimeMillis());
+            out.put("partition_millis", db.partitionMillis());
+            out.put("retention_millis", db.retentionMillis());
+            out.put("stats", statsToMap(db.stats()));
+            out.put("metrics", db.metricsSnapshot());
+            out.put("slow_ops", db.metrics().slowOpRows());
+            Map<String, TsdbStats> byMeasurement = db.statsByMeasurement();
+            List<Map<String, Object>> measurements = new ArrayList<>();
+            for (String name : db.measurements()) {
+                Map<String, Object> mm = new LinkedHashMap<>();
+                mm.put("name", name);
+                MeasurementSchema schema = db.schema(name);
+                Map<String, Object> fields = new LinkedHashMap<>();
+                if (schema != null) {
+                    for (Map.Entry<String, FieldType> fe : schema.fields().entrySet()) {
+                        fields.put(fe.getKey(), fe.getValue().name());
+                    }
+                }
+                mm.put("fields", fields);
+                TsdbStats st = byMeasurement.get(name);
+                mm.put("stats", st == null ? null : statsToMap(st));
+                measurements.add(mm);
+            }
+            out.put("measurements", measurements);
+            List<Map<String, Object>> rules = new ArrayList<>();
+            for (RollupRule r : db.rollupRules()) rules.add(ruleToMap(r));
+            out.put("rollups", rules);
+            respond(ex, 200, Json.stringify(out));
+        } catch (Exception e) {
+            respondException(ex, e);
+        }
+    }
+
+    private static byte[] loadDashboard() {
+        try (InputStream in = TsdbHttpServer.class.getResourceAsStream(DASHBOARD_RESOURCE)) {
+            if (in == null) throw new ZTsdbException("缺少内置控制台资源: " + DASHBOARD_RESOURCE);
+            return in.readAllBytes();
+        } catch (IOException e) {
+            throw new ZTsdbException("读取内置控制台资源失败: " + e.getMessage(), e);
+        }
+    }
+
+    private static Map<String, Object> statsToMap(TsdbStats s) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("measurements", s.measurements());
+        m.put("series", s.series());
+        m.put("points", s.points());
+        m.put("memory_points", s.memoryPoints());
+        m.put("disk_points", s.diskPoints());
+        m.put("partitions", s.partitions());
+        m.put("segments", s.segments());
+        m.put("segment_bytes", s.segmentBytes());
+        m.put("wal_bytes", s.walBytes());
+        m.put("min_timestamp", s.minTimestamp());
+        m.put("max_timestamp", s.maxTimestamp());
+        return m;
     }
 
     private void handleMetrics(HttpExchange ex) throws IOException {
@@ -325,7 +419,9 @@ public final class TsdbHttpServer implements AutoCloseable {
                 sql = body;
             }
             SqlResult result = db.querySql(sql);
-            respond(ex, 200, Json.stringify(result.toJsonMap()));
+            Map<String, Object> resp = new LinkedHashMap<>(result.toJsonMap());
+            resp.put("scanned_points", result.scannedPoints());
+            respond(ex, 200, Json.stringify(resp));
         } catch (Exception e) {
             respondException(ex, e);
         }

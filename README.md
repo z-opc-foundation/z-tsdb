@@ -17,7 +17,7 @@
   - `wal.log` 帧格式 `[magic][len][crc32][payload]`，每批写入先写 WAL 再更新内存；打开时从 `walOffset` 重放并截断半截/损坏尾帧。
   - 提交顺序：写新段 → manifest(`walOffset=N`) → 删旧段 → 截断 WAL → manifest(`walOffset=0`)；打开时清理孤儿段/临时文件，清单内段缺失或损坏直接报错；数据目录独占文件锁 `LOCK`（默认开启）。
 - **跨分区段合并（spanning segment）**：`compactRange(measurement, from, to)` 把与范围相交的普通分区段与已有跨分区段合并为一个 `spanning=true` 的新段（段清单记录 `spanning`，加载时挂到 measurement 级 `spanningSegments`，不参与按分区标签索引，只用段级字典裁剪）；与普通分区段共存时按段 `seq` 从旧到新 + 内存最新做 LWW 合并；对存在跨分区段的 measurement 做删除会按全测量合并去重后重写，保证旧值不会因新段序号更大而复活。
-- **后台维护线程**：`TsdbOptions.backgroundCompactionMillis(>0)` 开启单线程 daemon 定时任务：按 `retentionMillis` 清理过期点并把内存点落盘（`background_compactions_total` / `background_compaction_time_ms`）；`close()` 自动停止。
+- **后台维护线程**：`TsdbOptions.backgroundCompactionMillis(>0)` 开启单线程 daemon 定时任务：按 `retentionMillis` 清理过期点并把内存点落盘（`background_compactions_total` / `background_compaction_time_ms`）；开启 `backgroundRollup(true)` 时每轮自动推进所有 rollup 规则并持久化 watermark；`close()` 自动停止。
 - **SQL 查询子集**：`db.querySql(sql)` / `SqlResult`（列 + 行）：
   - `SELECT * | 列 [AS 别名] | 聚合(...) [AS 别名] FROM measurement`
   - `WHERE` 支持 `AND/OR/NOT`、`= != <> < <= > >=`、`=~`/`!~`（全串正则）、`IN`、`BETWEEN`、`IS [NOT] NULL`、`MATCH(field,'查询')`，值为数字、字符串、时间字面量（ISO-8601 / `yyyy-MM-dd`）与 `now() - 5m`。
@@ -25,12 +25,18 @@
   - 聚合函数：`count(*)` / `count(f)` / `sum` / `avg` / `min` / `max` / `first` / `last` / `range` / `stddev` / `median` / `quantile(f, q)` / `increase` / `rate` / `derivative`；聚合查询允许选择 GROUP BY 中的标签列；时间桶聚合自动在结果首列输出 `time`。
   - WHERE 中顶层的 `time` 比较、标签等值/IN/正则与 `MATCH` 会被下推为时间范围、`TagMatcher`、`FullTextMatcher` 以复用分区/段/块裁剪，再对点执行完整谓词。
 - **HTTP 服务**：`TsdbHttpServer`（JDK 内置 `com.sun.net.httpserver`，零依赖，默认绑定 `127.0.0.1`，支持端口 0 随机端口）：
-  - `GET /health`、`GET /stats`、`GET /metrics`（Prometheus 文本）、`GET /api/v1/measurements`
+  - `GET /dashboard`（内置可观测性前端控制台单页 HTML，零外部 CDN/依赖）、`GET /api/v1/overview`（控制台总览：统计 + 指标 + 慢操作 + measurement 列表 + rollup 规则）、`GET /health`、`GET /stats`、`GET /metrics`（Prometheus 文本）、`GET /api/v1/measurements`
   - `POST /api/v1/write`（单点 / `{"measurement","points":[...]}` / 数组，时间戳支持毫秒数字或 ISO-8601 字符串）
   - `POST /api/v1/query_raw`（from/to/tags/where/match/order/limit/offset）
   - `POST /api/v1/query`（聚合：measurement/field/agg/from/to/interval/timeOffset/quantile/groupBy/fill/tags/match/limit/offset）
-  - `POST /api/v1/sql`（JSON `{"sql":"..."}` 或请求体直接为 SQL 文本）
+  - `POST /api/v1/sql`（JSON `{"sql":"..."}` 或请求体直接为 SQL 文本；响应额外包含 `scanned_points`）
   - 管理/元数据端点：`GET /api/v1/series?measurement=`（标签序列）、`GET /api/v1/tags?measurement=`（标签键与取值）、`GET /api/v1/rollups`、`POST /api/v1/rollup`（`{"id","upto"}`，省略 id 执行全部规则）、`POST /api/v1/delete`（`type = range / before / series / measurement / retention`）、`POST /api/v1/compact`（`measurement` 可选，`from/to` 可选）、`POST /api/v1/snapshot`（`{"dir":"..."}`）
+- **内置可观测性前端控制台（v3.2.0）**：`TsdbHttpServer` 直接托管 `GET /dashboard`，浏览器打开即可使用；单页 HTML + 原生 CSS/JS + Canvas 图表，零外部资源。
+  - **总览**：KPI（点数/序列/分区/段/存储/WAL/内存/错误/延迟）、实时吞吐与延迟/块缓存趋势（基于两次轮询的计数器增量计算）、Measurement 列表（字段 Schema、点数、序列数、存储、时间范围、一键跳到趋势）、慢操作记录、原始指标 JSON。
+  - **数据浏览**：按 measurement / 数值字段 / 聚合函数 / 时间间隔 / 时间范围查询聚合趋势，支持按标签 `groupBy` 多序列折线图、Canvas 悬停提示与原始点表格。
+  - **SQL 控制台**：执行 SQL 子集并展示结果表、行数/列数/耗时/扫描点数与错误信息，示例查询一键填充。
+  - **元数据与运维**：Rollup 规则列表与一键运行、标签键值/序列列表浏览、创建一致性快照、跨分区段合并（带确认）。
+  - 前端每 2/5/10 秒轮询 `/api/v1/overview`（可暂停），断线自动标记离线；样式适配桌面与移动端。
 - **一致性快照与校验**：`db.snapshot(dir)` 在写锁内先 flush，再把 `manifest.zts`、生效段文件与 `rollups.json` 复制到空目录，写出带每个文件大小与 SHA-256 的 `snapshot.json`（返回 `SnapshotInfo`）；`Tsdb.verifySnapshot(dir)` 逐文件校验大小与 SHA-256；快照目录可直接 `Tsdb.open(dir)` 打开，不含 WAL/LOCK。
 - **多节点集群 / 分片复制（`com.zifang.z.tsdb.cluster`）**：
   - `ClusterConfig`：静态成员 URL 列表 + `replicationFactor`（默认 2）+ 请求超时。
@@ -40,8 +46,8 @@
 - **降采样/聚合查询 `TsQuery`**：`groupBy` 标签、时间桶 `interval`、对齐偏移 `timeOffset`、`AVG / SUM / MIN / MAX / COUNT / FIRST / LAST / RANGE / MEDIAN / STDDEV / QUANTILE / INCREASE / RATE / DERIVATIVE`、`skip` + `limit`、`fill`（`NONE / ZERO / PREVIOUS / LINEAR / NULL`）。
 - **删除与保留**：`deleteRange`、`deleteBefore`、`deleteSeries`、`deleteMeasurement`、`setRetention` + `applyRetention`；删除重写受影响分区/跨分区段并走同一提交协议（manifest + 截断 WAL），重开不复活。
 - **并发**：读写锁（读查询并发；写/删/flush/compact/close 持有写锁）；块缓存独立同步。
-- **观测 `TsMetrics`**：在 v2 指标基础上新增 `segment_blocks_loaded_total`、`segment_blocks_skipped_total`、`segments_pruned_total`、`background_compactions_total`、`background_compaction_time_ms`；`metricsSnapshot()` 额外暴露 `block_cache_blocks` / `block_cache_capacity`；`stats()` 不加载数据块（用段索引统计点数/序列数/时间范围）。
-- **打开选项 `TsdbOptions`**：`partitionMillis`、`sync`、`exclusiveLock`、`maxMemoryPoints`、`maxWalBytes`、`retentionMillis`、`backgroundCompactionMillis`、`blockCacheBlocks`。
+- **观测 `TsMetrics`**：在 v2 指标基础上新增 `segment_blocks_loaded_total`、`segment_blocks_skipped_total`、`segments_pruned_total`、`background_compactions_total`、`background_compaction_time_ms`；`metricsSnapshot()` 额外暴露 `block_cache_blocks` / `block_cache_capacity`；`stats()` 不加载数据块（用段索引统计点数/序列数/时间范围）；`statsByMeasurement()` 返回按 measurement 分组的统计（同样只读段索引）。
+- **打开选项 `TsdbOptions`**：`partitionMillis`、`sync`、`exclusiveLock`、`maxMemoryPoints`、`maxWalBytes`、`retentionMillis`、`backgroundCompactionMillis`、`backgroundRollup`、`blockCacheBlocks`。
 
 ## 快速开始
 
@@ -49,6 +55,7 @@
 try (Tsdb db = Tsdb.open(TsdbOptions.builder(Path.of("/data/tsdb"))
         .partitionMillis(3600_000L)
         .backgroundCompactionMillis(60_000)
+        .backgroundRollup(true)
         .blockCacheBlocks(256)
         .build())) {
     db.write("http_latency", 1766000000000L,
@@ -104,7 +111,9 @@ List<RawPoint> pts = node.queryRaw("cpu", 0, Long.MAX_VALUE);                 //
 HTTP 示例：
 
 ```bash
+# 浏览器打开 http://localhost:8080/dashboard 使用内置可观测性控制台
 curl -s localhost:8080/health
+curl -s localhost:8080/api/v1/overview
 curl -s -X POST localhost:8080/api/v1/write -d '{"measurement":"cpu","timestamp":1000,"tags":{"host":"a"},"fields":{"v":1.5}}'
 curl -s -X POST localhost:8080/api/v1/query_raw -d '{"measurement":"cpu","from":0,"to":9999}'
 curl -s -X POST localhost:8080/api/v1/sql -d '{"sql":"SELECT host, avg(v) AS avg_v FROM cpu GROUP BY time(1m), host HAVING avg_v > 10 ORDER BY time DESC, host"}'
@@ -114,6 +123,7 @@ curl -s -X POST localhost:8080/api/v1/rollup -d '{"id":"latency_1m","upto":17660
 curl -s -X POST localhost:8080/api/v1/delete -d '{"type":"range","measurement":"cpu","from":0,"to":1000}'
 curl -s -X POST localhost:8080/api/v1/compact -d '{"measurement":"cpu"}'
 curl -s -X POST localhost:8080/api/v1/snapshot -d '{"dir":"/backup/tsdb-snap"}'
+# 前端控制台：浏览器打开 localhost:8080/dashboard；总览数据：curl -s localhost:8080/api/v1/overview
 curl -s localhost:8080/metrics
 ```
 
@@ -124,15 +134,25 @@ db.metrics().setSlowThresholdMillis(20);
 Map<String, Object> snap = db.metricsSnapshot();  // 含 segment_blocks_loaded_total / segments_pruned_total / background_compactions_total ...
 String prom = db.prometheusMetrics();
 TsdbStats stats = db.stats();
+Map<String, TsdbStats> perMeasurement = db.statsByMeasurement();  // 按 measurement 分组的统计
 ```
 
-## 升级说明（2.0.0 → 3.1.0）
+启动 HTTP 服务后，浏览器访问 `http://<host>:<port>/dashboard` 即可打开内置观测控制台（总览 / 数据浏览 / SQL 控制台 / 元数据与运维）。
+
+![控制台总览](_doc/assets/dashboard-overview.png)
+
+![数据浏览](_doc/assets/dashboard-explore.png)
+
+更多页面截图见 [`_doc/assets/`](_doc/assets/)。
+
+## 升级说明（2.0.0 → 3.2.0）
 
 - 段格式升级为 v3（分块 + 段级索引：块 min/max 时间、块 CRC、块/段全文 token、标签字典、序列键），仍可读 v1/v2 段；旧段在首次被重写（flush/删除合并）时升级为 v3。
 - manifest 升级为 v2（段元数据新增 `seq` 与 `spanning`），仍可读 v1 manifest；v1 manifest 在下次提交时写为 v2。
 - 新增公开类：`FullTextMatcher`、`TextTokenizer`（包内）、`SqlResult`、`Json`、`TsdbHttpServer`、`RollupRule`，以及 `com.zifang.z.tsdb.cluster` 下的 `ClusterConfig` / `ClusterClient` / `ClusterNode`；`SegmentCodec.Index`/`BlockMeta` 新增公开记录类型与 `tryReadIndex`/`readBlock`（包内）。原有公开 API 保持兼容。
 - `Tsdb.stats()` 不再为统计序列数加载全部数据块（v3 段索引包含序列键集合）。
 - 3.1.0：新增 `Tsdb.snapshot` / `Tsdb.verifySnapshot` + `SnapshotInfo`、HTTP 管理与元数据端点、SQL `HAVING` 与多列 `ORDER BY`、集群删除/合并广播；纯增量，磁盘格式与既有公开 API 不变。
+- 3.2.0：新增内置可观测性前端控制台 `GET /dashboard`、总览聚合接口 `GET /api/v1/overview`、`Tsdb.statsByMeasurement()`、`TsdbOptions.backgroundRollup(boolean)`（后台维护自动推进 rollup）、SQL 响应 `scanned_points`；纯增量，磁盘格式与既有公开 API 不变。
 
 ## 写入与一致性
 
@@ -162,11 +182,11 @@ TsdbStats stats = db.stats();
 仍不包含（有意保持轻量）：
 
 - 集群：无共识/选主/自动故障转移，静态成员配置，写/删除/合并要求全部 owner 成功（失败可能部分副本已生效，需上层重试），成员变更需人工同步，无自动重新分片与 hinted handoff；跨分片聚合/SQL 未做自动 scatter-gather（集群读为按 measurement 路由的原始点/全文检索）；`deleteSeries` 的标签为完整精确标签集。
-- HTTP：无鉴权/TLS/限流，面向内网或本机；`com.sun.net.httpserver` 适合轻量场景。
+- HTTP：无鉴权/TLS/限流，面向内网或本机；`com.sun.net.httpserver` 适合轻量场景；内置控制台面向本机/内网观测，写/删/合并等管理操作请在可信网络使用。
 - SQL：子集语法，不支持 JOIN、子查询、多 measurement、自定义函数；`HAVING` 只能引用 SELECT 中的列别名或已选聚合函数，不支持未选聚合与聚合间算术表达式；聚合仅数值字段（`count` 可统计任意字段）；`GROUP BY` 不含标签时结果不自动附带分组标签列。
 - 快照：进程内基于写锁 + flush 的冷/温快照（非硬链接或并行增量备份），期间阻塞写入；内存库不支持快照；`snapshot.json` 校验只覆盖快照生成时的清单，快照目录被打开写入后元数据不再代表当前目录。
 - 文本索引：分词为 ASCII 整词 + CJK 单字/相邻 bigram，不是完整中文分词器；`MATCH` 为字段级 AND 语义，不支持短语/模糊/排序打分。
-- 持久化 rollup：按 watermark 手动/由调用方定时触发（后台维护线程仅做 retention 与 flush，不自动跑 rollup）；规则仅支持单源字段聚合到同标签序列；`uptoMillis` 之前的完整桶一旦推进不会回算，迟到数据需手工重置规则。
+- 持久化 rollup：按 watermark 手动/由调用方触发，或开启 `backgroundCompactionMillis` + `backgroundRollup(true)` 后由后台维护线程自动推进；规则仅支持单源字段聚合到同标签序列；`uptoMillis` 之前的完整桶一旦推进不会回算，迟到数据需手工重置规则。
 - 段级标签索引是段内标签值字典（用于整段排除），不是逐标签倒排求交。
 
 ## 构建与测试

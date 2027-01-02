@@ -56,6 +56,7 @@ public final class Tsdb implements AutoCloseable {
     private boolean closed;
     private TsStorage.ManifestData manifest;
     private ScheduledExecutorService maintenance;
+    private boolean autoRollup;
 
     private record PointKey(long timestamp, String seriesKey) {}
 
@@ -259,6 +260,7 @@ public final class Tsdb implements AutoCloseable {
                 }
             }
             loadRollups();
+            this.autoRollup = options.backgroundRollup();
             if (!storage.inMemory() && options.backgroundCompactionMillis() > 0) {
                 startMaintenance(options.backgroundCompactionMillis());
             }
@@ -302,6 +304,23 @@ public final class Tsdb implements AutoCloseable {
             if (dirty) {
                 flushInternal(null);
                 did = true;
+            }
+            if (autoRollup && !rollups.isEmpty()) {
+                long upto = System.currentTimeMillis();
+                boolean changed = false;
+                for (RollupRule rule : List.copyOf(rollups.values())) {
+                    try {
+                        long before = rule.watermark();
+                        runRollupInternal(rule, upto);
+                        if (rule.watermark() != before) changed = true;
+                    } catch (RuntimeException e) {
+                        metrics.recordError(System.nanoTime() - t0, "ROLLUP", e);
+                    }
+                }
+                if (changed) {
+                    persistRollups();
+                    did = true;
+                }
             }
             if (did) metrics.recordBackgroundMaintenance(System.nanoTime() - t0);
         } catch (RuntimeException e) {
@@ -1918,50 +1937,73 @@ public final class Tsdb implements AutoCloseable {
         lock.lock();
         try {
             ensureOpen();
-            long points = 0, memory = 0, disk = 0, partitions = 0, segments = 0, segmentBytes = 0;
-            long minTs = Long.MAX_VALUE, maxTs = Long.MIN_VALUE;
-            long seriesCount = 0;
-            for (MeasurementData md : measurements.values()) {
-                Set<String> localSeries = new HashSet<>();
-                for (PartitionData pd : md.partitions.values()) {
-                    partitions++;
-                    for (RawPoint p : pd.memory.values()) {
-                        memory++;
-                        points++;
-                        localSeries.add(p.seriesKey());
-                        if (p.timestamp() < minTs) minTs = p.timestamp();
-                        if (p.timestamp() > maxTs) maxTs = p.timestamp();
-                    }
-                }
-                List<SegRef> segs = allSegments(md);
-                for (SegRef seg : segs) {
-                    segments++;
-                    disk += seg.pointCount;
-                    points += seg.pointCount;
-                    if (seg.pointCount > 0) {
-                        if (seg.minTs < minTs) minTs = seg.minTs;
-                        if (seg.maxTs > maxTs) maxTs = seg.maxTs;
-                    }
-                    if (seg.index != null) {
-                        localSeries.addAll(seg.index.seriesKeys());
-                    } else if (seg.eager != null) {
-                        for (RawPoint p : seg.eager) localSeries.add(p.seriesKey());
-                    }
-                    if (!storage.inMemory() && seg.path != null) {
-                        try {
-                            segmentBytes += Files.size(seg.path);
-                        } catch (IOException ignored) {
-                        }
-                    }
-                }
-                seriesCount += localSeries.size();
-            }
-            long wal = storage.walSize();
-            return new TsdbStats(measurements.size(), seriesCount, points, memory, disk, partitions, segments,
-                    segmentBytes, wal, points == 0 ? 0 : minTs, points == 0 ? 0 : maxTs);
+            return computeStats(null);
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * 按 measurement 分组的统计快照（顺序与 measurements() 一致）；只读段索引，不加载数据块。
+     */
+    public Map<String, TsdbStats> statsByMeasurement() {
+        Lock lock = rw.readLock();
+        lock.lock();
+        try {
+            ensureOpen();
+            Map<String, TsdbStats> out = new LinkedHashMap<>();
+            for (String name : measurements.keySet()) out.put(name, computeStats(name));
+            return out;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private TsdbStats computeStats(String onlyMeasurement) {
+        long points = 0, memory = 0, disk = 0, partitions = 0, segments = 0, segmentBytes = 0;
+        long minTs = Long.MAX_VALUE, maxTs = Long.MIN_VALUE;
+        long seriesCount = 0;
+        long measCount = 0;
+        for (MeasurementData md : measurements.values()) {
+            if (onlyMeasurement != null && !md.name.equals(onlyMeasurement)) continue;
+            measCount++;
+            Set<String> localSeries = new HashSet<>();
+            for (PartitionData pd : md.partitions.values()) {
+                partitions++;
+                for (RawPoint p : pd.memory.values()) {
+                    memory++;
+                    points++;
+                    localSeries.add(p.seriesKey());
+                    if (p.timestamp() < minTs) minTs = p.timestamp();
+                    if (p.timestamp() > maxTs) maxTs = p.timestamp();
+                }
+            }
+            List<SegRef> segs = allSegments(md);
+            for (SegRef seg : segs) {
+                segments++;
+                disk += seg.pointCount;
+                points += seg.pointCount;
+                if (seg.pointCount > 0) {
+                    if (seg.minTs < minTs) minTs = seg.minTs;
+                    if (seg.maxTs > maxTs) maxTs = seg.maxTs;
+                }
+                if (seg.index != null) {
+                    localSeries.addAll(seg.index.seriesKeys());
+                } else if (seg.eager != null) {
+                    for (RawPoint p : seg.eager) localSeries.add(p.seriesKey());
+                }
+                if (!storage.inMemory() && seg.path != null) {
+                    try {
+                        segmentBytes += Files.size(seg.path);
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+            seriesCount += localSeries.size();
+        }
+        long wal = onlyMeasurement == null ? storage.walSize() : 0;
+        return new TsdbStats(measCount, seriesCount, points, memory, disk, partitions, segments,
+                segmentBytes, wal, points == 0 ? 0 : minTs, points == 0 ? 0 : maxTs);
     }
 
     public void setRetention(long millis) {

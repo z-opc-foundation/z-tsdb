@@ -106,4 +106,41 @@ class TsdbRollupTest {
             assertNotNull(out.get(0).tags().get("svc"));
         }
     }
+
+    @Test
+    void backgroundMaintenanceAutoRollup(@TempDir Path dir) throws Exception {
+        long now = System.currentTimeMillis();
+        try (Tsdb db = Tsdb.open(TsdbOptions.builder(dir)
+                .partitionMillis(1000)
+                .backgroundCompactionMillis(80)
+                .backgroundRollup(true)
+                .build())) {
+            db.write("cpu", now - 2000, Map.of("host", "a"), Map.of("value", 1.0));
+            db.write("cpu", now - 1000, Map.of("host", "a"), Map.of("value", 3.0));
+            db.addRollup("auto_avg_1s", "cpu", "value", TsQuery.Agg.AVG, 1000);
+            long deadline = System.currentTimeMillis() + 5000;
+            boolean advanced = false;
+            while (System.currentTimeMillis() < deadline) {
+                if (db.rollupRule("auto_avg_1s").orElseThrow().watermark() > 0) {
+                    advanced = true;
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            assertTrue(advanced, "后台维护应自动推进 rollup watermark");
+            List<RawPoint> pts = db.queryRaw("cpu_rollup_1000ms", Long.MIN_VALUE, Long.MAX_VALUE, Map.of());
+            assertEquals(2, pts.size());
+            Object bg = db.metricsSnapshot().get("background_compactions_total");
+            assertTrue(bg instanceof Number && ((Number) bg).longValue() > 0);
+        }
+        // 自动 rollup 的 watermark 已持久化，重开后不会重复产出
+        try (Tsdb db = Tsdb.open(TsdbOptions.builder(dir)
+                .partitionMillis(1000)
+                .backgroundCompactionMillis(80)
+                .backgroundRollup(true)
+                .build())) {
+            assertEquals(2, db.queryRaw("cpu_rollup_1000ms", Long.MIN_VALUE, Long.MAX_VALUE, Map.of()).size());
+            assertTrue(db.rollupRule("auto_avg_1s").orElseThrow().watermark() > 0);
+        }
+    }
 }

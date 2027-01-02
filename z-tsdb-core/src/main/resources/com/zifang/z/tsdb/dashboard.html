@@ -1,0 +1,1808 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>z-tsdb · 可观测性控制台</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: rgba(15, 23, 42, .78);
+    --panel-solid: #0f172a;
+    --line: rgba(148, 163, 184, .14);
+    --line-strong: rgba(148, 163, 184, .28);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --accent: #22d3ee;
+    --accent2: #818cf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #fb7185;
+    --purple: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(1100px 560px at 8% -12%, rgba(34, 211, 238, .11), transparent 60%),
+      radial-gradient(900px 520px at 100% 0%, rgba(129, 140, 248, .12), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  code, pre, .mono { font-family: var(--mono); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  button, input, select, textarea { font-family: inherit; }
+
+  .shell { max-width: 1440px; margin: 0 auto; padding: 0 22px 36px; }
+  .shell-header {
+    position: sticky; top: 0; z-index: 30;
+    background: rgba(7, 11, 20, .82);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--line);
+    margin: 0 -22px;
+    padding: 0 22px;
+  }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0 10px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 11px; flex: none;
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 18px; color: #04111c;
+    background: linear-gradient(135deg, #67e8f9, #22d3ee 45%, #818cf8);
+    box-shadow: 0 6px 22px rgba(34, 211, 238, .32);
+  }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: .2px; display: flex; align-items: baseline; gap: 8px; }
+  .brand h1 span { font-size: 12px; font-weight: 500; color: var(--muted); letter-spacing: .8px; text-transform: uppercase; }
+  .brand p { margin: 1px 0 0; font-size: 12px; color: var(--muted); }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 11px; border-radius: 999px; font-size: 12px;
+    border: 1px solid var(--line); background: rgba(15, 23, 42, .7); color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+  .pill.ok { color: #a7f3d0; border-color: rgba(52, 211, 153, .32); background: rgba(16, 185, 129, .08); }
+  .pill.ok .dot { background: var(--green); box-shadow: 0 0 0 4px rgba(52, 211, 153, .14); animation: pulse 2.2s infinite; }
+  .pill.err { color: #fecdd3; border-color: rgba(251, 113, 133, .35); background: rgba(244, 63, 94, .1); }
+  .pill.err .dot { background: var(--red); }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid rgba(34, 211, 238, .32);
+    background: linear-gradient(180deg, rgba(34, 211, 238, .18), rgba(34, 211, 238, .08));
+    color: #cffafe;
+    padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; transition: .16s ease; white-space: nowrap;
+  }
+  .btn:hover { border-color: rgba(34, 211, 238, .62); background: rgba(34, 211, 238, .2); }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; transform: none; }
+  .btn.ghost { border-color: var(--line); background: rgba(15, 23, 42, .65); color: var(--muted); }
+  .btn.ghost:hover { color: var(--text); border-color: var(--line-strong); background: rgba(30, 41, 59, .7); }
+  .btn.small { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
+  .btn.danger { border-color: rgba(251, 113, 133, .35); background: rgba(244, 63, 94, .1); color: #fecdd3; }
+  .btn.danger:hover { border-color: rgba(251, 113, 133, .65); background: rgba(244, 63, 94, .18); }
+
+  .select-wrap { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  select, input[type="text"], input[type="number"], textarea {
+    background: rgba(2, 6, 23, .62);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 9px;
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  select:focus, input:focus, textarea:focus { border-color: rgba(34, 211, 238, .6); box-shadow: 0 0 0 3px rgba(34, 211, 238, .12); }
+  input:disabled { color: var(--dim); cursor: not-allowed; opacity: .65; }
+  input::placeholder, textarea::placeholder { color: var(--dim); }
+  select { padding-right: 22px; }
+
+  .tabs { display: flex; gap: 2px; padding: 0 0 0; overflow-x: auto; }
+  .tab-btn {
+    appearance: none; background: transparent; border: 0; border-bottom: 2px solid transparent;
+    color: var(--muted); padding: 9px 16px 10px; font-size: 13px; font-weight: 600;
+    cursor: pointer; white-space: nowrap; transition: color .15s ease;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+  main { padding-top: 18px; }
+  .tab-panel { display: none; animation: fade .18s ease; }
+  .tab-panel.active { display: block; }
+  @keyframes fade { from { opacity: .35; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+  .card {
+    background: linear-gradient(180deg, rgba(15, 23, 42, .86), rgba(11, 18, 32, .92));
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .22);
+    padding: 16px 18px;
+    min-width: 0;
+  }
+  .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+  .card-title { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: .1px; }
+  .card-sub { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+  .section-gap { margin-top: 16px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .grid-main { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .kpi {
+    position: relative; overflow: hidden;
+    border: 1px solid var(--line); border-radius: 13px; padding: 14px 15px 13px;
+    background: linear-gradient(180deg, rgba(15, 23, 42, .84), rgba(11, 18, 32, .9));
+  }
+  .kpi::after {
+    content: ""; position: absolute; inset: 0 auto 0 0; width: 3px;
+    background: var(--kpi-color, var(--accent)); opacity: .85;
+  }
+  .kpi-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  .kpi-value { margin-top: 5px; font-size: 24px; font-weight: 750; letter-spacing: -.4px; font-family: var(--mono); line-height: 1.15; }
+  .kpi-sub { margin-top: 4px; font-size: 11.5px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .chart-box { position: relative; width: 100%; height: 232px; }
+  .chart-box.small { height: 196px; }
+  .chart-box canvas { width: 100%; height: 100%; display: block; }
+  .chart-tip {
+    position: absolute; display: none; pointer-events: none; z-index: 8;
+    min-width: 158px; padding: 8px 10px; border-radius: 9px;
+    background: rgba(2, 6, 23, .96); border: 1px solid var(--line-strong);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .45); font-size: 11.5px;
+  }
+  .tip-time { color: var(--muted); margin-bottom: 5px; font-family: var(--mono); }
+  .tip-row { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
+  .tip-row i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+  .tip-row span { color: var(--muted); flex: 1; overflow: hidden; text-overflow: ellipsis; max-width: 130px; white-space: nowrap; }
+  .tip-row b { font-family: var(--mono); font-weight: 600; }
+  .legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .legend-item i { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  .legend-item b { color: var(--text); font-family: var(--mono); font-weight: 600; }
+
+  .table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+  .table-wrap.short { max-height: 330px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th {
+    text-align: left; font-weight: 600; color: var(--muted); font-size: 11.5px;
+    padding: 9px 11px; background: rgba(2, 6, 23, .55); border-bottom: 1px solid var(--line);
+    white-space: nowrap; position: sticky; top: 0; z-index: 2;
+  }
+  td { padding: 8px 11px; border-bottom: 1px solid rgba(148, 163, 184, .09); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: rgba(34, 211, 238, .045); }
+  th.num, td.num { text-align: right; font-family: var(--mono); }
+  td.mono { font-family: var(--mono); }
+  .empty { padding: 26px 12px; text-align: center; color: var(--dim); font-size: 12.5px; }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 6px; font-size: 11px;
+    background: rgba(148, 163, 184, .1); border: 1px solid var(--line);
+    color: var(--muted); font-family: var(--mono); margin: 1px 2px 1px 0;
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .chip.accent { color: #a5f3fc; border-color: rgba(34, 211, 238, .25); background: rgba(34, 211, 238, .08); }
+  .chip.green { color: #a7f3d0; border-color: rgba(52, 211, 153, .25); background: rgba(52, 211, 153, .08); }
+  .chip.amber { color: #fde68a; border-color: rgba(251, 191, 36, .25); background: rgba(251, 191, 36, .08); }
+  .chip.red { color: #fecdd3; border-color: rgba(251, 113, 133, .25); background: rgba(251, 113, 133, .08); }
+
+  .slow-list { display: flex; flex-direction: column; gap: 6px; max-height: 330px; overflow: auto; }
+  .slow-row {
+    display: grid; grid-template-columns: auto auto 1fr auto; gap: 8px; align-items: center;
+    padding: 7px 9px; border-radius: 8px; background: rgba(2, 6, 23, .45);
+    border: 1px solid rgba(148, 163, 184, .1); font-size: 12px;
+  }
+  .slow-op { font-family: var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .slow-ms { font-family: var(--mono); color: var(--amber); font-weight: 600; }
+  .slow-time { color: var(--dim); font-family: var(--mono); font-size: 11px; }
+
+  .form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field label { font-size: 11.5px; color: var(--muted); }
+  .field select, .field input { width: 100%; }
+  .field.wide { grid-column: span 2; }
+  .range-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+  .range-row .field { flex: 1 1 160px; }
+  .hint { color: var(--dim); font-size: 11.5px; }
+  .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  textarea#sqlInput {
+    width: 100%; min-height: 120px; resize: vertical; padding: 12px 14px;
+    font-family: var(--mono); font-size: 13px; line-height: 1.6;
+    background: rgba(2, 6, 23, .72);
+  }
+  .examples { display: flex; gap: 6px; flex-wrap: wrap; }
+  .example-btn {
+    border: 1px solid var(--line); background: rgba(15, 23, 42, .65); color: var(--muted);
+    padding: 4px 9px; border-radius: 7px; font-size: 11.5px; cursor: pointer; font-family: var(--mono);
+  }
+  .example-btn:hover { color: var(--accent); border-color: rgba(34, 211, 238, .4); }
+  .meta-line { font-size: 12px; color: var(--muted); margin: 10px 0 8px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .meta-line b { color: var(--text); font-family: var(--mono); font-weight: 600; }
+  .error-box {
+    display: none; margin: 10px 0; padding: 10px 12px; border-radius: 9px;
+    border: 1px solid rgba(251, 113, 133, .35); background: rgba(244, 63, 94, .1);
+    color: #fecdd3; font-size: 12.5px; font-family: var(--mono); white-space: pre-wrap; word-break: break-word;
+  }
+  .error-box.show { display: block; }
+
+  pre.result-pre {
+    margin: 10px 0 0; padding: 10px 12px; border-radius: 9px; overflow: auto; max-height: 260px;
+    background: rgba(2, 6, 23, .6); border: 1px solid var(--line);
+    font-size: 11.5px; line-height: 1.55; color: #cbd5e1;
+  }
+  details.raw-metrics { margin-top: 16px; }
+  details.raw-metrics summary { cursor: pointer; color: var(--muted); font-size: 12.5px; padding: 4px 0; user-select: none; }
+  details.raw-metrics summary:hover { color: var(--accent); }
+
+  .meta-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  .tags-block { display: flex; flex-direction: column; gap: 10px; }
+  .tag-group { border: 1px solid var(--line); border-radius: 9px; padding: 9px 10px; background: rgba(2, 6, 23, .35); }
+  .tag-key { font-family: var(--mono); font-size: 12px; color: var(--accent); margin-bottom: 5px; }
+  .series-list { display: flex; flex-direction: column; gap: 4px; max-height: 280px; overflow: auto; }
+  .series-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 3px 0; border-bottom: 1px dashed rgba(148, 163, 184, .08); }
+  .series-row:last-child { border-bottom: 0; }
+
+  .toast {
+    position: fixed; right: 22px; bottom: 22px; z-index: 99;
+    padding: 10px 14px; border-radius: 10px; font-size: 12.5px;
+    background: rgba(2, 6, 23, .96); border: 1px solid rgba(34, 211, 238, .35);
+    color: #cffafe; box-shadow: 0 14px 34px rgba(0, 0, 0, .45);
+    opacity: 0; transform: translateY(8px); pointer-events: none; transition: .2s ease; max-width: 360px;
+  }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.err { border-color: rgba(251, 113, 133, .45); color: #fecdd3; }
+
+  footer { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--dim); font-size: 11.5px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  footer .links { display: flex; gap: 12px; flex-wrap: wrap; }
+
+  @media (max-width: 1100px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-main { grid-template-columns: 1fr; }
+    .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 760px) {
+    .shell { padding: 0 12px 28px; }
+    .shell-header { margin: 0 -12px; padding: 0 12px; }
+    .grid-2, .grid-3, .meta-layout { grid-template-columns: 1fr; }
+    .kpi-grid { grid-template-columns: 1fr; }
+    .form-grid { grid-template-columns: 1fr; }
+    .field.wide { grid-column: span 1; }
+    .kpi-value { font-size: 21px; }
+    .chart-box { height: 210px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="shell-header">
+    <div class="topbar">
+      <div class="brand">
+        <div class="logo">Z</div>
+        <div>
+          <h1>z-tsdb <span>Observability</span></h1>
+          <p>零依赖时序数据库 · 实时观测与查询控制台</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <div id="connPill" class="pill"><span class="dot"></span><span id="connText">连接中…</span></div>
+        <label class="select-wrap">刷新
+          <select id="refreshSelect" aria-label="刷新间隔">
+            <option value="2000">2 秒</option>
+            <option value="5000" selected>5 秒</option>
+            <option value="10000">10 秒</option>
+            <option value="0">暂停</option>
+          </select>
+        </label>
+        <button id="refreshBtn" class="btn">立即刷新</button>
+        <a class="btn ghost" href="/metrics" target="_blank" rel="noopener">Prometheus /metrics</a>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs" aria-label="控制台导航">
+      <button class="tab-btn active" data-tab="overview">总览</button>
+      <button class="tab-btn" data-tab="explore">数据浏览</button>
+      <button class="tab-btn" data-tab="sql">SQL 控制台</button>
+      <button class="tab-btn" data-tab="ops">元数据与运维</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- ===== View: 总览 ===== -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="kpi-grid">
+        <div class="kpi" style="--kpi-color:#22d3ee">
+          <div class="kpi-label">总点数</div>
+          <div class="kpi-value" id="kPoints">—</div>
+          <div class="kpi-sub" id="kPointsSub">磁盘 — · 内存 —</div>
+        </div>
+        <div class="kpi" style="--kpi-color:#818cf8">
+          <div class="kpi-label">序列数 / 分区</div>
+          <div class="kpi-value" id="kSeries">—</div>
+          <div class="kpi-sub" id="kSeriesSub">分区 — · 段 —</div>
+        </div>
+        <div class="kpi" style="--kpi-color:#34d399">
+          <div class="kpi-label">Measurement</div>
+          <div class="kpi-value" id="kMeasurements">—</div>
+          <div class="kpi-sub" id="kMeasurementsSub">保留 — · 分区粒度 —</div>
+        </div>
+        <div class="kpi" style="--kpi-color:#a78bfa">
+          <div class="kpi-label">段存储 / WAL</div>
+          <div class="kpi-value" id="kStorage">—</div>
+          <div class="kpi-sub" id="kStorageSub">WAL — · 清单提交 —</div>
+        </div>
+        <div class="kpi" style="--kpi-color:#60a5fa">
+          <div class="kpi-label">内存点数</div>
+          <div class="kpi-value" id="kMemory">—</div>
+          <div class="kpi-sub" id="kMemorySub">内存占比 — · 自动 flush —</div>
+        </div>
+        <div class="kpi" style="--kpi-color:#fbbf24">
+          <div class="kpi-label">查询 / 写入次数</div>
+          <div class="kpi-value" id="kOps">—</div>
+          <div class="kpi-sub" id="kOpsSub">写入 — · 查询 —</div>
+        </div>
+        <div class="kpi" style="--kpi-color:#fb7185">
+          <div class="kpi-label">错误 / 慢操作</div>
+          <div class="kpi-value" id="kErrors">—</div>
+          <div class="kpi-sub" id="kErrorsSub">慢操作 — · 去重 —</div>
+        </div>
+        <div class="kpi" style="--kpi-color:#34d399">
+          <div class="kpi-label">平均 / 最大延迟</div>
+          <div class="kpi-value" id="kLatency">—</div>
+          <div class="kpi-sub" id="kLatencySub">最大 — · 运行 —</div>
+        </div>
+      </div>
+
+      <div class="grid-3 section-gap">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">实时吞吐</h2>
+              <p class="card-sub">按刷新周期对累计计数器求增量</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><i style="background:#22d3ee"></i>写入 <b id="rateWriteVal">—</b></span>
+              <span class="legend-item"><i style="background:#fbbf24"></i>查询 <b id="rateQueryVal">—</b></span>
+            </div>
+          </div>
+          <div class="chart-box small"><canvas id="chartThroughput" aria-label="吞吐趋势"></canvas></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">查询延迟</h2>
+              <p class="card-sub">写入与查询快照的均值 / 最大值</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><i style="background:#34d399"></i>平均 <b id="latAvgVal">—</b></span>
+              <span class="legend-item"><i style="background:#fb7185"></i>最大 <b id="latMaxVal">—</b></span>
+            </div>
+          </div>
+          <div class="chart-box small"><canvas id="chartLatency" aria-label="延迟趋势"></canvas></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">块缓存与索引裁剪</h2>
+              <p class="card-sub">每秒加载 / 跳过块数与段裁剪</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><i style="background:#818cf8"></i>裁剪率 <b id="cacheSkipVal">—</b></span>
+            </div>
+          </div>
+          <div class="chart-box small"><canvas id="chartCache" aria-label="块缓存与裁剪趋势"></canvas></div>
+        </div>
+      </div>
+
+      <div class="grid-main section-gap">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Measurement 列表</h2>
+              <p class="card-sub">字段类型、序列数、点数、存储与时间范围（只读段索引）</p>
+            </div>
+          </div>
+          <div class="table-wrap short">
+            <table>
+              <thead>
+                <tr>
+                  <th>Measurement</th>
+                  <th>字段 Schema</th>
+                  <th class="num">点数</th>
+                  <th class="num">序列</th>
+                  <th>存储</th>
+                  <th>时间范围</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="measBody">
+                <tr><td colspan="7"><div class="empty">等待数据加载…</div></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">慢操作记录</h2>
+              <p class="card-sub" id="slowOpsSub">最近超过阈值的写入 / 查询</p>
+            </div>
+          </div>
+          <div id="slowOps" class="slow-list"><div class="empty">暂无慢操作记录</div></div>
+        </div>
+      </div>
+
+      <details class="raw-metrics">
+        <summary>查看原始指标快照（/stats 同源数据）</summary>
+        <pre class="result-pre" id="metricsJson">{}</pre>
+      </details>
+    </section>
+
+    <!-- ===== View: 数据浏览 ===== -->
+    <section id="tab-explore" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">聚合趋势查询</h2>
+            <p class="card-sub">按 measurement / 数值字段 / 聚合函数 / 时间间隔查询并可视化</p>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="expMeasurement">Measurement</label>
+            <select id="expMeasurement"></select>
+          </div>
+          <div class="field">
+            <label for="expField">数值字段</label>
+            <select id="expField"></select>
+          </div>
+          <div class="field">
+            <label for="expAgg">聚合函数</label>
+            <select id="expAgg">
+              <option value="avg">avg</option>
+              <option value="sum">sum</option>
+              <option value="min">min</option>
+              <option value="max">max</option>
+              <option value="count">count</option>
+              <option value="first">first</option>
+              <option value="last">last</option>
+              <option value="median">median</option>
+              <option value="stddev">stddev</option>
+              <option value="p90">p90</option>
+              <option value="p99">p99</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="expInterval">时间间隔</label>
+            <select id="expInterval">
+              <option value="auto" selected>自动</option>
+              <option value="1000">1 秒</option>
+              <option value="60000">1 分钟</option>
+              <option value="300000">5 分钟</option>
+              <option value="3600000">1 小时</option>
+              <option value="86400000">1 天</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="expRange">时间范围</label>
+            <select id="expRange">
+              <option value="all" selected>全部数据</option>
+              <option value="15m">最近 15 分钟</option>
+              <option value="1h">最近 1 小时</option>
+              <option value="6h">最近 6 小时</option>
+              <option value="24h">最近 24 小时</option>
+              <option value="7d">最近 7 天</option>
+              <option value="custom">自定义</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="expFrom">起始时间戳（ms）</label>
+            <input type="number" id="expFrom" step="1" disabled>
+          </div>
+          <div class="field">
+            <label for="expTo">结束时间戳（ms）</label>
+            <input type="number" id="expTo" step="1" disabled>
+          </div>
+          <div class="field">
+            <label for="expGroupBy">按标签分组（逗号分隔）</label>
+            <input type="text" id="expGroupBy" placeholder="如 host,env（可选）">
+          </div>
+        </div>
+        <div class="range-row">
+          <div class="toolbar">
+            <button id="expQueryBtn" class="btn">查询趋势</button>
+            <button id="expRawBtn" class="btn ghost">查询原始点（最新 50 条）</button>
+            <span class="hint" id="expPlanHint"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card section-gap">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">趋势图</h2>
+            <p class="card-sub" id="expSummary">选择条件后点击「查询趋势」</p>
+          </div>
+          <div class="legend" id="expLegend"></div>
+        </div>
+        <div class="chart-box" style="height:320px"><canvas id="exploreChart" aria-label="聚合趋势图"></canvas></div>
+      </div>
+
+      <div class="card section-gap" id="expRawCard" style="display:none">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">原始点</h2>
+            <p class="card-sub" id="rawSummary"></p>
+          </div>
+        </div>
+        <div class="table-wrap short">
+          <table>
+            <thead>
+              <tr><th>时间</th><th class="num">timestamp</th><th>标签</th><th>字段</th></tr>
+            </thead>
+            <tbody id="rawBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== View: SQL 控制台 ===== -->
+    <section id="tab-sql" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">SQL 查询</h2>
+            <p class="card-sub">支持 SELECT / WHERE / GROUP BY time(1m) / HAVING / ORDER BY / LIMIT / OFFSET</p>
+          </div>
+          <div class="toolbar">
+            <button id="sqlRunBtn" class="btn">执行查询</button>
+            <button id="sqlClearBtn" class="btn ghost">清空</button>
+          </div>
+        </div>
+        <textarea id="sqlInput" spellcheck="false" placeholder="SELECT ..."></textarea>
+        <div class="toolbar" style="margin-top:10px;justify-content:space-between">
+          <div class="examples" id="sqlExamples">
+            <button class="example-btn" data-sql="SELECT * FROM cpu LIMIT 10">SELECT * FROM cpu</button>
+            <button class="example-btn" data-sql="SELECT time(1m) AS t, avg(value) AS avg_value, max(value) AS max_value FROM cpu GROUP BY time(1m) ORDER BY t DESC LIMIT 20">按分钟聚合</button>
+            <button class="example-btn" data-sql="SELECT host, count(*) AS cnt, avg(value) AS avg_value FROM cpu GROUP BY host ORDER BY cnt DESC">按标签分组</button>
+            <button class="example-btn" data-sql="SELECT host, avg(value) AS avg_value FROM cpu GROUP BY host HAVING avg(value) > 0 ORDER BY avg_value DESC">HAVING 过滤</button>
+          </div>
+          <span class="hint">快捷键：Ctrl / ⌘ + Enter</span>
+        </div>
+        <div id="sqlError" class="error-box"></div>
+        <div class="meta-line" id="sqlMeta"><span>尚未执行查询</span></div>
+        <div class="table-wrap short" id="sqlTableWrap" style="display:none">
+          <table>
+            <thead><tr id="sqlHead"></tr></thead>
+            <tbody id="sqlBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== View: 元数据与运维 ===== -->
+    <section id="tab-ops" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Rollup 规则</h2>
+              <p class="card-sub">持久化降采样规则；可立即推进到当前时间</p>
+            </div>
+            <button id="rollupRunAllBtn" class="btn ghost small">运行全部规则</button>
+          </div>
+          <div class="table-wrap short">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Source → Target</th>
+                  <th>字段 / 聚合</th>
+                  <th>间隔</th>
+                  <th>Watermark</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="rollupBody">
+                <tr><td colspan="6"><div class="empty">暂无 rollup 规则</div></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">标签与序列</h2>
+              <p class="card-sub">查看 measurement 的标签键值与完整序列列表</p>
+            </div>
+            <div class="toolbar">
+              <select id="metaMeasurement" aria-label="选择 measurement"></select>
+              <button id="metaRefreshBtn" class="btn small">加载</button>
+            </div>
+          </div>
+          <div id="metaContent"><div class="empty">选择一个 measurement 后加载</div></div>
+        </div>
+      </div>
+
+      <div class="grid-2 section-gap">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">创建一致性快照</h2>
+              <p class="card-sub">写锁内 flush 并复制 manifest / 段 / rollups.json，生成带 SHA-256 校验清单的快照目录</p>
+            </div>
+          </div>
+          <div class="toolbar">
+            <input type="text" id="snapDir" placeholder="/tmp/z-tsdb-snapshot" style="flex:1;min-width:200px">
+            <button id="snapBtn" class="btn">创建快照</button>
+          </div>
+          <pre class="result-pre" id="snapResult">尚未创建快照</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">跨分区段合并</h2>
+              <p class="card-sub">省略 measurement 表示所有 measurement；from / to 可选（毫秒时间戳）</p>
+            </div>
+          </div>
+          <div class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+            <div class="field">
+              <label for="compactMeasurement">Measurement</label>
+              <input type="text" id="compactMeasurement" placeholder="留空 = 全部">
+            </div>
+            <div class="field">
+              <label for="compactFrom">from（ms）</label>
+              <input type="number" id="compactFrom" step="1" placeholder="可选">
+            </div>
+            <div class="field">
+              <label for="compactTo">to（ms）</label>
+              <input type="number" id="compactTo" step="1" placeholder="可选">
+            </div>
+          </div>
+          <div class="toolbar" style="margin-top:10px">
+            <button id="compactBtn" class="btn danger">执行合并</button>
+          </div>
+          <pre class="result-pre" id="compactResult">尚未执行合并</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>z-tsdb · 内置可观测性控制台（零外部依赖，数据全部来自本机 HTTP API）</span>
+    <span class="links">
+      <a href="/api/v1/overview" target="_blank" rel="noopener">/api/v1/overview</a>
+      <a href="/stats" target="_blank" rel="noopener">/stats</a>
+      <a href="/metrics" target="_blank" rel="noopener">/metrics</a>
+      <a href="/health" target="_blank" rel="noopener">/health</a>
+    </span>
+  </footer>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var PALETTE = ['#22d3ee', '#fbbf24', '#a78bfa', '#34d399', '#fb7185', '#60a5fa', '#f472b6', '#2dd4bf'];
+
+  var state = {
+    overview: null,
+    refreshMs: 5000,
+    timer: null,
+    tab: 'overview',
+    prevSample: null,
+    history: { t: [], write: [], query: [], latAvg: [], latMax: [], loaded: [], skipped: [], pruned: [] },
+    explore: { inited: false, lastResult: null },
+    metaLoadedFor: null
+  };
+
+  // ---------------------------------------------------------------- utils
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+  function num(v) { var n = Number(v); return Number.isFinite(n) ? n : 0; }
+  function fmtInt(v) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    return Math.round(n).toLocaleString('en-US');
+  }
+  function fmtNum(v, digits) {
+    if (digits == null) digits = 1;
+    var n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    var a = Math.abs(n);
+    if (a >= 1e9) return (n / 1e9).toFixed(digits) + 'B';
+    if (a >= 1e6) return (n / 1e6).toFixed(digits) + 'M';
+    if (a >= 1e3 && (a >= 1e4 || !Number.isInteger(n))) return (n / 1e3).toFixed(digits) + 'K';
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(digits);
+  }
+  function fmtBytes(v) {
+    var n = Number(v);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n < 1024) return n + ' B';
+    var u = ['KB', 'MB', 'GB', 'TB'];
+    var x = n / 1024, i = 0;
+    while (x >= 1024 && i < u.length - 1) { x /= 1024; i++; }
+    return x.toFixed(x >= 100 ? 0 : 1) + ' ' + u[i];
+  }
+  function fmtMs(v) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    if (n < 1) return n.toFixed(2) + ' ms';
+    if (n < 1000) return n.toFixed(n < 10 ? 2 : 1) + ' ms';
+    if (n < 60000) return (n / 1000).toFixed(2) + ' s';
+    return (n / 60000).toFixed(1) + ' min';
+  }
+  function fmtDuration(v) {
+    var ms = Number(v);
+    if (!Number.isFinite(ms) || ms < 0) return '—';
+    var s = Math.floor(ms / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+    if (d > 0) return d + 'd ' + (h % 24) + 'h ' + (m % 60) + 'm';
+    if (h > 0) return h + 'h ' + (m % 60) + 'm';
+    if (m > 0) return m + 'm ' + (s % 60) + 's';
+    return s + 's';
+  }
+  function fmtInterval(ms) {
+    var n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n % 86400000 === 0) return (n / 86400000) + 'd';
+    if (n % 3600000 === 0) return (n / 3600000) + 'h';
+    if (n % 60000 === 0) return (n / 60000) + 'm';
+    if (n % 1000 === 0) return (n / 1000) + 's';
+    return n + 'ms';
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtClock(ts) {
+    if (ts == null || !Number.isFinite(Number(ts))) return '—';
+    var d = new Date(Number(ts));
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function fmtDateTime(ts) {
+    if (ts == null || !Number.isFinite(Number(ts))) return '—';
+    var d = new Date(Number(ts));
+    return (d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function fmtAxis(ts, span) {
+    var d = new Date(Number(ts));
+    if (span > 2 * 86400000) return (d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    if (span > 6 * 3600000) return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function toast(msg, isErr) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (isErr ? ' err' : '');
+    clearTimeout(el._t);
+    el._t = setTimeout(function () { el.className = 'toast' + (isErr ? ' err' : ''); }, 3200);
+  }
+  function tagsLabel(tags) {
+    if (!tags) return '全部序列';
+    var keys = Object.keys(tags);
+    if (!keys.length) return '全部序列';
+    return keys.map(function (k) { return k + '=' + tags[k]; }).join(' ');
+  }
+  function tagsHtml(tags) {
+    if (!tags) return '';
+    return Object.keys(tags).map(function (k) {
+      return '<span class="chip accent">' + esc(k) + '=' + esc(tags[k]) + '</span>';
+    }).join('');
+  }
+  async function readError(res, fallback) {
+    try {
+      var data = await res.json();
+      if (data && data.error) return data.error;
+    } catch (e) { /* ignore */ }
+    return fallback || ('HTTP ' + res.status);
+  }
+
+  // ---------------------------------------------------------------- charts
+  function initChartTooltip(canvas) {
+    if (canvas._tipBound) return;
+    canvas._tipBound = true;
+    var box = canvas.parentElement;
+    var tip = document.createElement('div');
+    tip.className = 'chart-tip';
+    box.appendChild(tip);
+    canvas.addEventListener('mousemove', function (e) {
+      var ch = canvas._chart;
+      if (!ch) { tip.style.display = 'none'; return; }
+      var rect = canvas.getBoundingClientRect();
+      var x = e.clientX - rect.left, y = e.clientY - rect.top;
+      if (x < ch.pad.l || x > ch.pad.l + ch.plotW || y < ch.pad.t || y > ch.pad.t + ch.plotH) {
+        tip.style.display = 'none';
+        return;
+      }
+      var t = ch.xmin + (x - ch.pad.l) / ch.plotW * (ch.xmax - ch.xmin);
+      var idx = 0, best = Infinity;
+      for (var i = 0; i < ch.xs.length; i++) {
+        var d = Math.abs(ch.xs[i] - t);
+        if (d < best) { best = d; idx = i; }
+      }
+      var html = '<div class="tip-time">' + esc(ch.xFmt ? ch.xFmt(ch.xs[idx]) : fmtDateTime(ch.xs[idx])) + '</div>';
+      ch.series.forEach(function (s) {
+        var v = s.values[idx];
+        html += '<div class="tip-row"><i style="background:' + s.color + '"></i><span>' + esc(s.name) + '</span><b>' +
+          (v == null ? '—' : esc(ch.yFmt ? ch.yFmt(v) : fmtNum(v, 3))) + '</b></div>';
+      });
+      tip.innerHTML = html;
+      tip.style.display = 'block';
+      var bw = box.clientWidth;
+      var left = x + 14;
+      if (left + 190 > bw) left = Math.max(4, x - 204);
+      tip.style.left = left + 'px';
+      tip.style.top = Math.max(4, Math.min(y - 12, box.clientHeight - 92)) + 'px';
+    });
+    canvas.addEventListener('mouseleave', function () { tip.style.display = 'none'; });
+  }
+
+  function drawLineChart(canvas, opts) {
+    canvas._lastOpts = opts;
+    initChartTooltip(canvas);
+    var dpr = window.devicePixelRatio || 1;
+    var rect = canvas.getBoundingClientRect();
+    var w = Math.max(220, rect.width || canvas.clientWidth || 300);
+    var h = Math.max(140, rect.height || canvas.clientHeight || 200);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    var ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    var pad = { l: 56, r: 16, t: 14, b: 28 };
+    var plotW = Math.max(10, w - pad.l - pad.r);
+    var plotH = Math.max(10, h - pad.t - pad.b);
+    var xs = opts.xs || [];
+    var series = (opts.series || []).map(function (s) {
+      return { name: s.name, color: s.color || PALETTE[0], values: s.values || [] };
+    });
+    var allVals = [];
+    series.forEach(function (s) {
+      s.values.forEach(function (v) {
+        if (v != null && Number.isFinite(Number(v))) allVals.push(Number(v));
+      });
+    });
+    if (!xs.length || !allVals.length) {
+      canvas._chart = null;
+      ctx.fillStyle = '#64748b';
+      ctx.font = '12px ' + 'ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(opts.emptyText || '暂无数据', w / 2, h / 2);
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    var xmin = Number(xs[0]), xmax = Number(xs[0]);
+    for (var i = 1; i < xs.length; i++) {
+      if (xs[i] < xmin) xmin = xs[i];
+      if (xs[i] > xmax) xmax = xs[i];
+    }
+    if (xmin === xmax) { xmin -= 1; xmax += 1; }
+    var ymin = Math.min.apply(null, allVals), ymax = Math.max.apply(null, allVals);
+    if (ymin === ymax) {
+      if (ymin === 0) { ymin = 0; ymax = 1; }
+      else { var delta = Math.abs(ymin) * 0.12 + 1; ymin -= delta; ymax += delta; }
+    } else {
+      var padY = (ymax - ymin) * 0.1;
+      ymin -= padY; ymax += padY;
+    }
+    if (opts.zeroBase && Math.min.apply(null, allVals) >= 0) ymin = 0;
+
+    var yFmt = opts.yFmt || function (v) { return fmtNum(v, 2); };
+    var span = xmax - xmin;
+    var xFmt = opts.xFmt || function (ts) { return fmtAxis(ts, span); };
+
+    // grid + y labels
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 1;
+    var yTicks = 4;
+    for (var yi = 0; yi <= yTicks; yi++) {
+      var gy = pad.t + plotH * yi / yTicks;
+      var gv = ymax - (ymax - ymin) * yi / yTicks;
+      ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+      ctx.beginPath();
+      ctx.moveTo(pad.l, gy);
+      ctx.lineTo(pad.l + plotW, gy);
+      ctx.stroke();
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(yFmt(gv), 4, gy);
+    }
+
+    // x ticks
+    var xTicks = Math.min(5, Math.max(2, xs.length));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (var xi = 0; xi < xTicks; xi++) {
+      var txv = xmin + (xmax - xmin) * xi / (xTicks - 1);
+      var gx = pad.l + plotW * xi / (xTicks - 1);
+      ctx.strokeStyle = 'rgba(148,163,184,0.08)';
+      ctx.beginPath();
+      ctx.moveTo(gx, pad.t);
+      ctx.lineTo(gx, pad.t + plotH);
+      ctx.stroke();
+      var label = xFmt(txv);
+      ctx.fillStyle = '#64748b';
+      var tw = ctx.measureText(label).width;
+      var lx = Math.max(pad.l + tw / 2, Math.min(pad.l + plotW - tw / 2, gx));
+      ctx.fillText(label, lx, pad.t + plotH + 8);
+    }
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+
+    function px(xv) { return pad.l + plotW * (xv - xmin) / (xmax - xmin); }
+    function py(yv) { return pad.t + plotH - plotH * (yv - ymin) / (ymax - ymin); }
+
+    series.forEach(function (s, si) {
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      var hasValid = false;
+      var path = [];
+      for (var i = 0; i < xs.length; i++) {
+        var raw = s.values[i];
+        if (raw == null || !Number.isFinite(Number(raw))) { path.push(null); continue; }
+        var pt = { x: px(xs[i]), y: py(Number(raw)) };
+        path.push(pt);
+        hasValid = true;
+      }
+      if (!hasValid) return;
+      if (opts.area && series.length === 1) {
+        var grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + plotH);
+        grad.addColorStop(0, 'rgba(34,211,238,0.20)');
+        grad.addColorStop(1, 'rgba(34,211,238,0.0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        var first = null, last = null;
+        for (var ai = 0; ai < path.length; ai++) {
+          var p0 = path[ai];
+          if (!p0) continue;
+          if (first === null) { first = p0; ctx.moveTo(p0.x, pad.t + plotH); ctx.lineTo(p0.x, p0.y); }
+          else ctx.lineTo(p0.x, p0.y);
+          last = p0;
+        }
+        if (first && last) {
+          ctx.lineTo(last.x, pad.t + plotH);
+          ctx.lineTo(first.x, pad.t + plotH);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.beginPath();
+      var started = false;
+      for (var li = 0; li < path.length; li++) {
+        var pp = path[li];
+        if (!pp) { started = false; continue; }
+        if (!started) { ctx.moveTo(pp.x, pp.y); started = true; }
+        else ctx.lineTo(pp.x, pp.y);
+      }
+      ctx.stroke();
+      if (xs.length <= 32) {
+        ctx.fillStyle = s.color;
+        for (var pi = 0; pi < path.length; pi++) {
+          var dot = path[pi];
+          if (!dot) continue;
+          ctx.beginPath();
+          ctx.arc(dot.x, dot.y, 2.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    });
+
+    canvas._chart = {
+      xs: xs, series: series, xmin: xmin, xmax: xmax, ymin: ymin, ymax: ymax,
+      pad: pad, plotW: plotW, plotH: plotH, xFmt: xFmt, yFmt: yFmt
+    };
+  }
+
+  function redrawCharts() {
+    ['chartThroughput', 'chartLatency', 'chartCache', 'exploreChart'].forEach(function (id) {
+      var c = $(id);
+      if (c && c._lastOpts) drawLineChart(c, c._lastOpts);
+    });
+  }
+  var resizeRaf = 0;
+  window.addEventListener('resize', function () {
+    if (resizeRaf) cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(redrawCharts);
+  });
+
+  // ---------------------------------------------------------------- overview
+  function setConnection(ok, ov) {
+    var pill = $('connPill');
+    pill.className = 'pill ' + (ok ? 'ok' : 'err');
+    if (ok) {
+      var up = ov && ov.metrics ? fmtDuration(ov.metrics.uptime_ms) : '—';
+      $('connText').textContent = '在线 · v' + (ov && ov.version ? ov.version : '?') + ' · 运行 ' + up;
+    } else {
+      $('connText').textContent = '连接断开';
+    }
+  }
+
+  function renderOverview(ov) {
+    var st = ov.stats || {};
+    var m = ov.metrics || {};
+    $('kPoints').textContent = fmtInt(st.points);
+    $('kPoints').title = fmtInt(st.points) + ' points';
+    $('kPointsSub').textContent = '磁盘 ' + fmtInt(st.disk_points) + ' · 内存 ' + fmtInt(st.memory_points);
+
+    $('kSeries').textContent = fmtInt(st.series);
+    $('kSeriesSub').textContent = '分区 ' + fmtInt(st.partitions) + ' · 段 ' + fmtInt(st.segments);
+
+    $('kMeasurements').textContent = fmtInt(st.measurements);
+    $('kMeasurementsSub').textContent = '保留 ' + (ov.retention_millis > 0 ? fmtInterval(ov.retention_millis) : '永久') +
+      ' · 分区 ' + fmtInterval(ov.partition_millis);
+
+    $('kStorage').textContent = fmtBytes(st.segment_bytes);
+    $('kStorageSub').textContent = 'WAL ' + fmtBytes(st.wal_bytes) + ' · 清单提交 ' + fmtInt(m.manifest_commits_total);
+
+    var memPct = st.points > 0 ? (num(st.memory_points) / num(st.points) * 100).toFixed(1) + '%' : '0%';
+    $('kMemory').textContent = fmtInt(st.memory_points);
+    $('kMemorySub').textContent = '内存占比 ' + memPct + ' · 自动 flush ' + fmtInt(m.auto_flushes_total);
+
+    $('kOps').textContent = fmtInt((num(m.queries_total) + num(m.writes_total)));
+    $('kOpsSub').textContent = '写入 ' + fmtInt(m.writes_total) + ' · 查询 ' + fmtInt(m.queries_total);
+
+    $('kErrors').textContent = fmtInt(m.errors_total);
+    $('kErrorsSub').textContent = '慢操作 ' + fmtInt(m.slow_ops_total) + ' · 去重 ' + fmtInt(m.points_deduped_total);
+
+    $('kLatency').textContent = fmtMs(m.latency_avg_ms);
+    $('kLatencySub').textContent = '最大 ' + fmtMs(m.latency_max_ms) + ' · 运行 ' + fmtDuration(m.uptime_ms);
+
+    // measurements table
+    var rows = (ov.measurements || []).map(function (mm) {
+      var s = mm.stats || {};
+      var fields = mm.fields || {};
+      var fieldHtml = Object.keys(fields).map(function (f) {
+        return '<span class="chip">' + esc(f) + ':' + esc(fields[f]) + '</span>';
+      }).join('') || '<span class="hint">—</span>';
+      var range = num(s.points) > 0 ? fmtDateTime(s.min_timestamp) + '<br><span class="hint">至 ' + fmtDateTime(s.max_timestamp) + '</span>' : '<span class="hint">—</span>';
+      return '<tr>' +
+        '<td><b>' + esc(mm.name) + '</b></td>' +
+        '<td>' + fieldHtml + '</td>' +
+        '<td class="num">' + fmtInt(s.points) + '</td>' +
+        '<td class="num">' + fmtInt(s.series) + '</td>' +
+        '<td>' + fmtBytes(s.segment_bytes) + '<br><span class="hint">内存 ' + fmtInt(s.memory_points) + ' 点</span></td>' +
+        '<td>' + range + '</td>' +
+        '<td><button class="btn small ghost" data-view-measurement="' + esc(mm.name) + '">查看趋势</button></td>' +
+        '</tr>';
+    });
+    $('measBody').innerHTML = rows.length ? rows.join('') :
+      '<tr><td colspan="7"><div class="empty">暂无 measurement，先向 /api/v1/write 写入数据</div></td></tr>';
+
+    // slow ops
+    var slow = ov.slow_ops || [];
+    $('slowOpsSub').textContent = '最近超过 ' + (m.slow_op_threshold_ms != null ? m.slow_op_threshold_ms : '—') + ' ms 的写入 / 查询（缓存 ' + slow.length + ' / 32）';
+    if (!slow.length) {
+      $('slowOps').innerHTML = '<div class="empty">暂无慢操作记录</div>';
+    } else {
+      $('slowOps').innerHTML = slow.slice().reverse().map(function (q) {
+        return '<div class="slow-row">' +
+          '<span class="slow-time">' + esc(fmtClock(q.timestamp)) + '</span>' +
+          '<span class="slow-ms">' + esc(fmtMs(q.duration_ms)) + '</span>' +
+          '<span class="slow-op" title="' + esc(q.op) + '">' + esc(q.op) + (q.error ? ' · ' + esc(q.error) : '') + '</span>' +
+          '<span class="chip ' + (q.success ? 'green' : 'red') + '">' + (q.success ? 'OK' : 'ERR') + '</span>' +
+          '</div>';
+      }).join('');
+    }
+
+    $('metricsJson').textContent = JSON.stringify(m, null, 2);
+  }
+
+  function sampleMetrics(ov) {
+    var m = ov.metrics || {};
+    var now = Date.now();
+    var prev = state.prevSample;
+    var rateWrite = 0, rateQuery = 0, rateLoaded = 0, rateSkipped = 0, ratePruned = 0;
+    if (prev) {
+      var dt = (now - prev.at) / 1000;
+      if (dt > 0) {
+        function delta(key) { return Math.max(0, num(m[key]) - num(prev.m[key])); }
+        rateWrite = delta('points_written_total') / dt;
+        rateQuery = delta('queries_total') / dt;
+        rateLoaded = delta('segment_blocks_loaded_total') / dt;
+        rateSkipped = delta('segment_blocks_skipped_total') / dt;
+        ratePruned = delta('segments_pruned_total') / dt;
+      }
+    }
+    state.prevSample = { at: now, m: Object.assign({}, m) };
+
+    var h = state.history;
+    h.t.push(now);
+    h.write.push(rateWrite);
+    h.query.push(rateQuery);
+    h.latAvg.push(num(m.latency_avg_ms));
+    h.latMax.push(num(m.latency_max_ms));
+    h.loaded.push(rateLoaded);
+    h.skipped.push(rateSkipped);
+    h.pruned.push(ratePruned);
+    var maxLen = 60;
+    if (h.t.length > maxLen) {
+      ['t', 'write', 'query', 'latAvg', 'latMax', 'loaded', 'skipped', 'pruned'].forEach(function (k) {
+        h[k] = h[k].slice(-maxLen);
+      });
+    }
+    $('rateWriteVal').textContent = fmtNum(rateWrite, 1) + ' 点/s';
+    $('rateQueryVal').textContent = fmtNum(rateQuery, 2) + ' 次/s';
+    $('latAvgVal').textContent = fmtMs(m.latency_avg_ms);
+    $('latMaxVal').textContent = fmtMs(m.latency_max_ms);
+    var loadedCum = num(m.segment_blocks_loaded_total), skippedCum = num(m.segment_blocks_skipped_total);
+    var skipPct = (loadedCum + skippedCum) > 0 ? (skippedCum / (loadedCum + skippedCum) * 100).toFixed(1) + '%' : '—';
+    $('cacheSkipVal').textContent = skipPct;
+  }
+
+  function renderOverviewCharts() {
+    var h = state.history;
+    drawLineChart($('chartThroughput'), {
+      xs: h.t,
+      series: [
+        { name: '写入点/s', color: '#22d3ee', values: h.write },
+        { name: '查询次/s', color: '#fbbf24', values: h.query }
+      ],
+      zeroBase: true,
+      area: false,
+      yFmt: function (v) { return fmtNum(v, 1); },
+      emptyText: '等待采样数据…'
+    });
+    drawLineChart($('chartLatency'), {
+      xs: h.t,
+      series: [
+        { name: '平均延迟', color: '#34d399', values: h.latAvg },
+        { name: '最大延迟', color: '#fb7185', values: h.latMax }
+      ],
+      yFmt: function (v) { return fmtNum(v, 2) + 'ms'; },
+      emptyText: '等待采样数据…'
+    });
+    drawLineChart($('chartCache'), {
+      xs: h.t,
+      series: [
+        { name: '加载块/s', color: '#818cf8', values: h.loaded },
+        { name: '跳过块/s', color: '#34d399', values: h.skipped },
+        { name: '裁剪段/s', color: '#fbbf24', values: h.pruned }
+      ],
+      zeroBase: true,
+      yFmt: function (v) { return fmtNum(v, 1); },
+      emptyText: '等待采样数据…'
+    });
+  }
+
+  async function refreshOverview(silent) {
+    try {
+      var res = await fetch('/api/v1/overview', { cache: 'no-store' });
+      if (!res.ok) throw new Error(await readError(res, 'HTTP ' + res.status));
+      var ov = await res.json();
+      state.overview = ov;
+      setConnection(true, ov);
+      renderOverview(ov);
+      sampleMetrics(ov);
+      renderOverviewCharts();
+      syncSelectors(ov);
+    } catch (e) {
+      setConnection(false);
+      if (!silent) toast('加载总览失败：' + e.message, true);
+    }
+  }
+
+  // ---------------------------------------------------------------- explore
+  function currentMeasurement() {
+    var ov = state.overview;
+    if (!ov) return null;
+    var name = $('expMeasurement').value;
+    var list = ov.measurements || [];
+    for (var i = 0; i < list.length; i++) if (list[i].name === name) return list[i];
+    return null;
+  }
+
+  function fillMeasurementOptions(sel, list) {
+    var names = list.map(function (m) { return m.name; });
+    var existing = Array.prototype.map.call(sel.options, function (o) { return o.value; });
+    var same = existing.length === names.length && existing.every(function (v, i) { return v === names[i]; });
+    if (same) return false;
+    var prev = sel.value;
+    sel.innerHTML = list.map(function (m) {
+      return '<option value="' + esc(m.name) + '">' + esc(m.name) + '</option>';
+    }).join('');
+    if (prev && names.indexOf(prev) >= 0) sel.value = prev;
+    return true;
+  }
+
+  function syncSelectors(ov) {
+    var list = ov.measurements || [];
+    fillMeasurementOptions($('expMeasurement'), list);
+    if (fillMeasurementOptions($('metaMeasurement'), list)) {
+      $('metaContent').dataset.loaded = '';
+    }
+    fillExploreFields();
+    renderRollups(ov.rollups || []);
+    if (state.tab === 'explore') {
+      syncRangeInputs();
+      ensureExploreInit();
+    }
+    if (state.tab === 'ops' && !$('metaContent').dataset.loaded) {
+      loadMeta();
+    }
+  }
+
+  function fillExploreFields() {
+    var mm = currentMeasurement();
+    var sel = $('expField');
+    if (!mm) { sel.innerHTML = ''; return; }
+    var prev = sel.value;
+    var fields = Object.keys(mm.fields || {}).filter(function (f) {
+      var t = mm.fields[f];
+      return t === 'DOUBLE' || t === 'LONG';
+    });
+    sel.innerHTML = fields.map(function (f) {
+      return '<option value="' + esc(f) + '">' + esc(f) + ' (' + esc(mm.fields[f]) + ')</option>';
+    }).join('');
+    if (!fields.length) {
+      sel.innerHTML = '<option value="">无数值字段</option>';
+      return;
+    }
+    if (prev && fields.indexOf(prev) >= 0) sel.value = prev;
+  }
+
+  function rangeMsByMode(mode) {
+    var map = { '15m': 900000, '1h': 3600000, '6h': 21600000, '24h': 86400000, '7d': 604800000 };
+    return map[mode] || 3600000;
+  }
+
+  function computeRange() {
+    var mode = $('expRange').value;
+    var now = Date.now();
+    var from, to;
+    if (mode === 'custom') {
+      from = Number($('expFrom').value);
+      to = Number($('expTo').value);
+    } else if (mode === 'all') {
+      var mm = currentMeasurement();
+      var st = mm && mm.stats;
+      if (st && num(st.points) > 0) {
+        from = num(st.min_timestamp);
+        to = num(st.max_timestamp) + 1;
+        if (to <= from) to = from + 1;
+      } else {
+        to = now + 1;
+        from = now - 3600000;
+      }
+    } else {
+      to = now + 1;
+      from = now - rangeMsByMode(mode);
+    }
+    return { from: from, to: to };
+  }
+
+  function syncRangeInputs() {
+    var custom = $('expRange').value === 'custom';
+    $('expFrom').disabled = !custom;
+    $('expTo').disabled = !custom;
+    if (!custom) {
+      var r = computeRange();
+      $('expFrom').value = r.from;
+      $('expTo').value = r.to;
+    }
+    updatePlanHint();
+  }
+
+  function pickInterval(span) {
+    var mode = $('expInterval').value;
+    if (mode !== 'auto') return Number(mode);
+    var opts = [1000, 5000, 15000, 60000, 300000, 900000, 1800000, 3600000, 21600000, 86400000, 604800000];
+    for (var i = 0; i < opts.length; i++) {
+      if (span / opts[i] <= 120) return opts[i];
+    }
+    return 604800000;
+  }
+
+  function updatePlanHint() {
+    var r = computeRange();
+    var span = r.to - r.from;
+    if (!(span > 0)) { $('expPlanHint').textContent = '时间范围非法'; return; }
+    var iv = pickInterval(span);
+    $('expPlanHint').textContent = '预计间隔 ' + fmtInterval(iv) + ' · 桶数约 ' + Math.max(1, Math.ceil(span / iv));
+  }
+
+  function ensureExploreInit() {
+    if (state.explore.inited || !state.overview) return;
+    var mm = currentMeasurement();
+    if (!mm) return;
+    state.explore.inited = true;
+    syncRangeInputs();
+    runExploreQuery();
+  }
+
+  async function runExploreQuery() {
+    var mm = currentMeasurement();
+    if (!mm) { toast('没有可查询的 measurement', true); return; }
+    var field = $('expField').value;
+    if (!field) { toast('该 measurement 没有数值字段', true); return; }
+    var r = computeRange();
+    if (!(r.to > r.from)) { toast('时间范围非法：to 必须大于 from', true); return; }
+    var span = r.to - r.from;
+    var interval = pickInterval(span);
+    var agg = $('expAgg').value;
+    var groupBy = $('expGroupBy').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+    var body = {
+      measurement: mm.name, field: field, agg: agg,
+      from: r.from, to: r.to, interval: interval
+    };
+    if (groupBy.length) body.groupBy = groupBy;
+    var btn = $('expQueryBtn');
+    btn.disabled = true;
+    btn.textContent = '查询中…';
+    try {
+      var res = await fetch('/api/v1/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) throw new Error(await readError(res, 'HTTP ' + res.status));
+      var data = await res.json();
+      state.explore.lastResult = data;
+      renderExploreResult(data, { mm: mm.name, field: field, agg: agg, interval: interval, from: r.from, to: r.to });
+    } catch (e) {
+      toast('聚合查询失败：' + e.message, true);
+      $('expSummary').textContent = '查询失败：' + e.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '查询趋势';
+    }
+  }
+
+  function renderExploreResult(data, ctx) {
+    var series = data.series || [];
+    var tsSet = {};
+    series.forEach(function (s) {
+      (s.buckets || []).forEach(function (b) { tsSet[b.timestamp] = true; });
+    });
+    var xs = Object.keys(tsSet).map(Number).sort(function (a, b) { return a - b; });
+    var colors = PALETTE;
+    var chartSeries = series.map(function (s, i) {
+      var map = {};
+      (s.buckets || []).forEach(function (b) { map[b.timestamp] = b.value; });
+      return {
+        name: tagsLabel(s.tags),
+        color: colors[i % colors.length],
+        values: xs.map(function (x) { return map[x] == null ? null : map[x]; })
+      };
+    });
+    $('expSummary').textContent = series.length + ' 条序列 · ' + xs.length + ' 个时间桶 · 间隔 ' + fmtInterval(ctx.interval) +
+      ' · ' + ctx.mm + '.' + ctx.field + ' (' + ctx.agg + ') · ' + fmtDateTime(ctx.from) + ' ~ ' + fmtDateTime(ctx.to);
+    $('expLegend').innerHTML = chartSeries.map(function (s) {
+      return '<span class="legend-item"><i style="background:' + s.color + '"></i>' + esc(s.name) + '</span>';
+    }).join('');
+    drawLineChart($('exploreChart'), {
+      xs: xs,
+      series: chartSeries,
+      yFmt: function (v) { return fmtNum(v, 3); },
+      emptyText: '该时间范围内没有数据'
+    });
+  }
+
+  async function runRawQuery() {
+    var mm = currentMeasurement();
+    if (!mm) { toast('没有可查询的 measurement', true); return; }
+    var r = computeRange();
+    if (!(r.to > r.from)) { toast('时间范围非法', true); return; }
+    var btn = $('expRawBtn');
+    btn.disabled = true;
+    btn.textContent = '查询中…';
+    try {
+      var res = await fetch('/api/v1/query_raw', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ measurement: mm.name, from: r.from, to: r.to, order: 'desc', limit: 50 })
+      });
+      if (!res.ok) throw new Error(await readError(res, 'HTTP ' + res.status));
+      var data = await res.json();
+      var points = data.points || [];
+      $('rawSummary').textContent = '返回 ' + points.length + ' 条原始点（按时间倒序，最多 50 条）';
+      $('rawBody').innerHTML = points.length ? points.map(function (p) {
+        var fields = Object.keys(p.fields || {}).map(function (k) {
+          var v = p.fields[k];
+          return '<span class="chip green">' + esc(k) + '=' + esc(typeof v === 'number' ? fmtNum(v, 4) : v) + '</span>';
+        }).join('');
+        return '<tr>' +
+          '<td class="mono">' + esc(fmtDateTime(p.timestamp)) + '</td>' +
+          '<td class="num">' + esc(p.timestamp) + '</td>' +
+          '<td>' + tagsHtml(p.tags) + '</td>' +
+          '<td>' + fields + '</td>' +
+          '</tr>';
+      }).join('') : '<tr><td colspan="4"><div class="empty">该时间范围内无原始点</div></td></tr>';
+      $('expRawCard').style.display = '';
+    } catch (e) {
+      toast('原始点查询失败：' + e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '查询原始点（最新 50 条）';
+    }
+  }
+
+  function openExplore(measurementName) {
+    switchTab('explore');
+    var sel = $('expMeasurement');
+    if (sel && measurementName) {
+      sel.value = measurementName;
+      fillExploreFields();
+    }
+    state.explore.inited = true;
+    syncRangeInputs();
+    runExploreQuery();
+  }
+
+  // ---------------------------------------------------------------- sql
+  async function runSql() {
+    var sql = $('sqlInput').value.trim();
+    if (!sql) { toast('请输入 SQL', true); return; }
+    var btn = $('sqlRunBtn');
+    btn.disabled = true;
+    btn.textContent = '执行中…';
+    $('sqlError').className = 'error-box';
+    $('sqlError').textContent = '';
+    $('sqlMeta').innerHTML = '<span>执行中…</span>';
+    var t0 = performance.now();
+    try {
+      var res = await fetch('/api/v1/sql', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sql: sql })
+      });
+      var elapsed = performance.now() - t0;
+      if (!res.ok) throw new Error(await readError(res, 'HTTP ' + res.status));
+      var data = await res.json();
+      renderSqlResult(data, elapsed);
+    } catch (e) {
+      $('sqlMeta').innerHTML = '<span>执行失败</span>';
+      $('sqlError').textContent = e.message;
+      $('sqlError').className = 'error-box show';
+      $('sqlTableWrap').style.display = 'none';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '执行查询';
+    }
+  }
+
+  function sqlCell(col, v) {
+    if (v == null) return '<span style="color:var(--dim)">NULL</span>';
+    if (typeof v === 'number') {
+      var lower = String(col).toLowerCase();
+      if ((lower === 'time' || lower === 'timestamp' || lower === 't') && Math.abs(v) > 1e11) {
+        return '<span title="' + esc(v) + '">' + esc(fmtDateTime(v)) + '</span>';
+      }
+      return esc(fmtNum(v, 4));
+    }
+    if (typeof v === 'object') return esc(JSON.stringify(v));
+    return esc(v);
+  }
+
+  function renderSqlResult(data, elapsed) {
+    var cols = data.columns || [];
+    var rows = data.rows || [];
+    var numericCols = cols.map(function (c, i) {
+      var seen = false;
+      for (var r = 0; r < rows.length; r++) {
+        var v = rows[r][i];
+        if (v == null) continue;
+        seen = true;
+        if (typeof v !== 'number') return false;
+      }
+      return seen;
+    });
+    $('sqlHead').innerHTML = cols.map(function (c, i) {
+      return '<th' + (numericCols[i] ? ' class="num"' : '') + '>' + esc(c) + '</th>';
+    }).join('');
+    $('sqlBody').innerHTML = rows.length ? rows.map(function (row) {
+      return '<tr>' + cols.map(function (c, i) {
+        var v = row[i];
+        var cls = numericCols[i] ? 'num' : '';
+        return '<td class="' + cls + '">' + sqlCell(c, v) + '</td>';
+      }).join('') + '</tr>';
+    }).join('') : '<tr><td colspan="' + Math.max(1, cols.length) + '"><div class="empty">查询成功，但无数据行</div></td></tr>';
+    $('sqlMeta').innerHTML =
+      '<span>行数 <b>' + rows.length + '</b></span>' +
+      '<span>列数 <b>' + cols.length + '</b></span>' +
+      '<span>耗时 <b>' + elapsed.toFixed(2) + ' ms</b></span>' +
+      (data.scanned_points != null ? '<span>扫描点数 <b>' + fmtInt(data.scanned_points) + '</b></span>' : '');
+    $('sqlTableWrap').style.display = '';
+  }
+
+  // ---------------------------------------------------------------- ops
+  function renderRollups(rules) {
+    var body = $('rollupBody');
+    if (!rules.length) {
+      body.innerHTML = '<tr><td colspan="6"><div class="empty">暂无 rollup 规则（可通过 Tsdb.addRollup 配置）</div></td></tr>';
+      return;
+    }
+    body.innerHTML = rules.map(function (r) {
+      var agg = r.agg === 'QUANTILE' ? r.agg + '(' + r.quantile + ')' : r.agg;
+      var wm = num(r.watermark) > 0 ? fmtDateTime(r.watermark) : '未开始';
+      return '<tr>' +
+        '<td class="mono"><b>' + esc(r.id) + '</b></td>' +
+        '<td class="mono">' + esc(r.source) + ' → ' + esc(r.target) + '</td>' +
+        '<td class="mono">' + esc(r.field) + ' · ' + esc(agg) + '</td>' +
+        '<td class="mono">' + esc(fmtInterval(r.interval)) + '</td>' +
+        '<td class="mono">' + esc(wm) + '</td>' +
+        '<td><button class="btn small" data-run-rollup="' + esc(r.id) + '">立即运行</button></td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  async function runRollup(id) {
+    try {
+      var body = { upto: Date.now() };
+      if (id) body.id = id;
+      var res = await fetch('/api/v1/rollup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) throw new Error(await readError(res, 'HTTP ' + res.status));
+      var data = await res.json();
+      toast('Rollup 完成，产出 ' + data.produced + ' 个桶');
+      refreshOverview(true);
+    } catch (e) {
+      toast('运行 rollup 失败：' + e.message, true);
+    }
+  }
+
+  async function loadMeta() {
+    var m = $('metaMeasurement').value;
+    var content = $('metaContent');
+    if (!m) { content.innerHTML = '<div class="empty">暂无 measurement</div>'; return; }
+    content.innerHTML = '<div class="empty">加载中…</div>';
+    try {
+      var q = '?measurement=' + encodeURIComponent(m);
+      var results = await Promise.all([
+        fetch('/api/v1/tags' + q, { cache: 'no-store' }),
+        fetch('/api/v1/series' + q, { cache: 'no-store' })
+      ]);
+      if (!results[0].ok) throw new Error(await readError(results[0], 'tags HTTP ' + results[0].status));
+      if (!results[1].ok) throw new Error(await readError(results[1], 'series HTTP ' + results[1].status));
+      var tagsData = await results[0].json();
+      var seriesData = await results[1].json();
+      var keys = tagsData.keys || [];
+      var values = tagsData.values || {};
+      var tagsHtmlBlock = keys.length ? keys.map(function (k) {
+        var vals = values[k] || [];
+        return '<div class="tag-group"><div class="tag-key">' + esc(k) + ' <span class="hint">(' + vals.length + ' 个取值)</span></div>' +
+          vals.map(function (v) { return '<span class="chip accent">' + esc(v) + '</span>'; }).join('') + '</div>';
+      }).join('') : '<div class="empty">该 measurement 暂无标签</div>';
+      var seriesList = seriesData.series || [];
+      var seriesRows = seriesList.slice(0, 200).map(function (s) {
+        return '<div class="series-row">' + (tagsHtml(s.tags) || '<span class="hint">空标签</span>') + '</div>';
+      }).join('');
+      var more = seriesList.length > 200 ? '<div class="hint" style="padding-top:6px">仅展示前 200 条，共 ' + seriesList.length + ' 条</div>' : '';
+      content.innerHTML = '<div class="meta-layout">' +
+        '<div class="tags-block"><div class="card-sub" style="margin-bottom:2px">标签键值（' + keys.length + ' 个键）</div>' + tagsHtmlBlock + '</div>' +
+        '<div class="tags-block"><div class="card-sub" style="margin-bottom:2px">序列列表（' + seriesList.length + ' 条）</div>' +
+        '<div class="series-list">' + (seriesRows || '<div class="empty">暂无序列</div>') + more + '</div></div>' +
+        '</div>';
+      content.dataset.loaded = '1';
+      content.dataset.for = m;
+      state.metaLoadedFor = m;
+    } catch (e) {
+      content.innerHTML = '<div class="error-box show">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  async function takeSnapshot() {
+    var dir = $('snapDir').value.trim();
+    if (!dir) { toast('请填写快照目录', true); return; }
+    var btn = $('snapBtn');
+    btn.disabled = true;
+    btn.textContent = '创建中…';
+    try {
+      var res = await fetch('/api/v1/snapshot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir: dir })
+      });
+      if (!res.ok) throw new Error(await readError(res, 'HTTP ' + res.status));
+      var data = await res.json();
+      $('snapResult').textContent = JSON.stringify(data, null, 2);
+      toast('快照创建成功：' + (data.file_count || 0) + ' 个文件 / ' + fmtBytes(data.total_bytes));
+      refreshOverview(true);
+    } catch (e) {
+      $('snapResult').textContent = '创建失败：' + e.message;
+      toast('创建快照失败：' + e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '创建快照';
+    }
+  }
+
+  async function runCompact() {
+    var body = {};
+    var m = $('compactMeasurement').value.trim();
+    if (m) body.measurement = m;
+    var from = $('compactFrom').value.trim();
+    var to = $('compactTo').value.trim();
+    if (from) body.from = Number(from);
+    if (to) body.to = Number(to);
+    if (body.from != null && body.to != null && body.to <= body.from) {
+      toast('to 必须大于 from', true);
+      return;
+    }
+    if (!window.confirm('确认执行跨分区段合并？该操作会重写匹配的段文件。')) return;
+    var btn = $('compactBtn');
+    btn.disabled = true;
+    btn.textContent = '合并中…';
+    try {
+      var res = await fetch('/api/v1/compact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) throw new Error(await readError(res, 'HTTP ' + res.status));
+      var data = await res.json();
+      $('compactResult').textContent = JSON.stringify(data, null, 2);
+      toast('合并完成：' + data.merged + ' 个段');
+      refreshOverview(true);
+    } catch (e) {
+      $('compactResult').textContent = '合并失败：' + e.message;
+      toast('合并失败：' + e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '执行合并';
+    }
+  }
+
+  // ---------------------------------------------------------------- tabs & bindings
+  function switchTab(tab) {
+    if (!document.getElementById('tab-' + tab)) tab = 'overview';
+    state.tab = tab;
+    document.querySelectorAll('.tab-btn').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.tab === tab);
+    });
+    document.querySelectorAll('.tab-panel').forEach(function (p) {
+      p.classList.toggle('active', p.id === 'tab-' + tab);
+    });
+    if (location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
+    if (tab === 'explore') {
+      syncRangeInputs();
+      ensureExploreInit();
+      redrawCharts();
+    } else if (tab === 'overview') {
+      redrawCharts();
+    } else if (tab === 'ops') {
+      if (state.overview && !$('metaContent').dataset.loaded) loadMeta();
+    }
+  }
+
+  function scheduleRefresh() {
+    if (state.timer) clearInterval(state.timer);
+    state.timer = null;
+    if (state.refreshMs > 0) {
+      state.timer = setInterval(function () {
+        if (!document.hidden) refreshOverview(true);
+      }, state.refreshMs);
+    }
+  }
+
+  function bindEvents() {
+    $('tabs').addEventListener('click', function (e) {
+      var btn = e.target.closest('.tab-btn');
+      if (btn) switchTab(btn.dataset.tab);
+    });
+    $('refreshSelect').addEventListener('change', function () {
+      state.refreshMs = Number(this.value) || 0;
+      scheduleRefresh();
+      toast(state.refreshMs > 0 ? '自动刷新：每 ' + (state.refreshMs / 1000) + ' 秒' : '已暂停自动刷新');
+    });
+    $('refreshBtn').addEventListener('click', function () { refreshOverview(false); });
+
+    $('measBody').addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-view-measurement]');
+      if (btn) openExplore(btn.dataset.viewMeasurement);
+    });
+
+    // explore
+    $('expMeasurement').addEventListener('change', function () {
+      fillExploreFields();
+      syncRangeInputs();
+    });
+    $('expRange').addEventListener('change', function () {
+      syncRangeInputs();
+      if (this.value === 'custom') {
+        var mm = currentMeasurement();
+        var st = mm && mm.stats;
+        if (!num($('expFrom').value) && st && num(st.points) > 0) $('expFrom').value = num(st.min_timestamp);
+        if (!num($('expTo').value) && st && num(st.points) > 0) $('expTo').value = num(st.max_timestamp) + 1;
+      }
+    });
+    $('expInterval').addEventListener('change', updatePlanHint);
+    $('expFrom').addEventListener('input', updatePlanHint);
+    $('expTo').addEventListener('input', updatePlanHint);
+    $('expQueryBtn').addEventListener('click', runExploreQuery);
+    $('expRawBtn').addEventListener('click', runRawQuery);
+
+    // sql
+    $('sqlRunBtn').addEventListener('click', runSql);
+    $('sqlClearBtn').addEventListener('click', function () {
+      $('sqlInput').value = '';
+      $('sqlError').className = 'error-box';
+      $('sqlMeta').innerHTML = '<span>尚未执行查询</span>';
+      $('sqlTableWrap').style.display = 'none';
+      $('sqlInput').focus();
+    });
+    $('sqlExamples').addEventListener('click', function (e) {
+      var btn = e.target.closest('.example-btn');
+      if (!btn) return;
+      $('sqlInput').value = btn.dataset.sql;
+      runSql();
+    });
+    $('sqlInput').addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        runSql();
+      }
+    });
+
+    // ops
+    $('rollupBody').addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-run-rollup]');
+      if (btn) runRollup(btn.dataset.runRollup);
+    });
+    $('rollupRunAllBtn').addEventListener('click', function () { runRollup(null); });
+    $('metaRefreshBtn').addEventListener('click', function () {
+      $('metaContent').dataset.loaded = '';
+      loadMeta();
+    });
+    $('metaMeasurement').addEventListener('change', function () {
+      $('metaContent').dataset.loaded = '';
+      loadMeta();
+    });
+    $('snapBtn').addEventListener('click', takeSnapshot);
+    $('compactBtn').addEventListener('click', runCompact);
+  }
+
+  function defaultSql() {
+    var ov = state.overview;
+    var list = (ov && ov.measurements) || [];
+    if (list.length) {
+      var name = list[0].name;
+      return 'SELECT * FROM ' + name + ' LIMIT 20';
+    }
+    return 'SELECT * FROM cpu LIMIT 20';
+  }
+
+  function init() {
+    bindEvents();
+    var hash = location.hash.replace('#', '');
+    if (hash) switchTab(hash);
+    else switchTab('overview');
+    refreshOverview(true).then(function () {
+      if (!$('sqlInput').value) $('sqlInput').value = defaultSql();
+      if (state.tab === 'ops') loadMeta();
+    });
+    scheduleRefresh();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

@@ -54,7 +54,7 @@ com.zifang.z.tsdb.cluster
 3. `TsStorage.appendWal`：一帧 `[magic][len][crc32][payload]`，`sync=true` 时 fsync。
 4. 写入内存分区（同 `(序列, ts)` 覆盖旧值，`points_deduped_total++`）并更新标签索引。
 5. 超过 `maxMemoryPoints` 或 `maxWalBytes` 时自动 `flushInternal`（`auto_flushes_total++`）。
-6. 后台维护线程（配置 `backgroundCompactionMillis > 0`）周期执行：retention 清理 + 内存/脏分区 flush。
+6. 后台维护线程（配置 `backgroundCompactionMillis > 0`）周期执行：retention 清理 + 内存/脏分区 flush；若同时开启 `backgroundRollup(true)`，每轮对全部 rollup 规则调用 `runRollupInternal(now)` 并持久化 watermark。
 
 ## 5. 查询路径（索引裁剪与懒加载）
 
@@ -95,8 +95,9 @@ com.zifang.z.tsdb.cluster
 
 ## 8. 后台维护、HTTP 与集群
 
-- **后台维护**：`ScheduledExecutorService` 单 daemon 线程，周期执行 retention 清理（若 `retentionMillis > 0`）+ 脏内存分区 flush；写锁内执行，`closed` 检查；记录 `background_compactions_total` 与耗时。
+- **后台维护**：`ScheduledExecutorService` 单 daemon 线程，周期执行 retention 清理（若 `retentionMillis > 0`）+ 脏内存分区 flush；开启 `backgroundRollup(true)` 时自动推进全部 rollup 规则并持久化 watermark；写锁内执行，`closed` 检查；记录 `background_compactions_total` 与耗时。
 - **HTTP**：每请求独立线程池；写/查/聚合/SQL 与管理端点（`/api/v1/series`、`/tags`、`/rollups`、`/rollup`、`/delete`、`/compact`、`/snapshot`）全部复用 `Tsdb` 公开 API；错误映射：`ZTsdbException`/`IllegalArgumentException` → 400，其余 500；未知路径 404，方法不符 405。
+- **前端观测（v3.2.0）**：`GET /dashboard` 返回内置单页 HTML（classpath 资源 `/com/zifang/z/tsdb/dashboard.html`，启动服务器时一次性载入内存，零外部 CDN/依赖）；`GET /api/v1/overview` 聚合 `stats()` + `metricsSnapshot()` + `slowOpRows()` + `statsByMeasurement()` + schema + rollup 规则，供前端一次轮询。前端为原生 JS + Canvas 折线图（含悬停提示），四个视图：总览（KPI/吞吐、延迟、块缓存趋势/measurement 表/慢操作）、数据浏览（`/api/v1/query` 聚合趋势 + `/api/v1/query_raw` 原始点）、SQL 控制台（`/api/v1/sql`）、元数据与运维（`/api/v1/tags`、`/series`、`/rollup`、`/snapshot`、`/compact`）；吞吐/块缓存速率由前端对相邻两次 `/api/v1/overview` 的累计计数器求差计算，最多保留 60 个采样点；默认 5 秒刷新（2s/10s/暂停可选）。
 - **集群**：`owners(measurement)` 用 `SHA-256(measurement + "\0" + memberUrl)` 前 8 字节打分降序取前 `replicationFactor` 个成员（纯函数，节点间无需协调）；写与管理操作（`deleteRange`/`deleteSeries`/`deleteMeasurement`/`compactRange`）同步发往所有 owner，任一失败收集后抛错；读按 owner 顺序尝试，失败自动回退下一副本；`isSelf` 时直接访问本地 `Tsdb`（管理操作本地直调、远端走对应 HTTP 端点）。
 - **快照**：`snapshot(targetDir)` 写锁内先 `flushInternal`，复制 manifest、清单内段与 rollups.json 到空目录并计算每个文件 SHA-256 写入 `snapshot.json`（`SnapshotInfo`）；`verifySnapshot(dir)` 逐文件核对大小与哈希并校验 manifest 哈希；快照目录可直接作为数据目录打开，不含 WAL/LOCK。
 
@@ -110,5 +111,5 @@ com.zifang.z.tsdb.cluster
 - 集群不做共识/选主/自动故障转移与自动重新分片；写要求全部副本成功（可能部分写入）；成员变更需人工同步配置；集群读覆盖原始点/全文检索，跨分片聚合/SQL 未做 scatter-gather。
 - HTTP 无鉴权/TLS/限流；SQL 为子集（无 JOIN/子查询/多 measurement；`HAVING` 只能引用已选列别名或已选聚合，无聚合间算术表达式）；全文分词为 ASCII 整词 + CJK 单字/bigram，AND 语义无排序打分。
 - 快照为写锁 + flush 的进程内一致性复制（阻塞写入，非增量/硬链接），内存库不支持；快照目录被打开写入后 `snapshot.json` 不再对应当前内容。
-- rollup 由调用方通过 `runRollup(s)` 触发（后台线程不自动运行）；迟到数据推进 watermark 后不回算。
+- rollup 由调用方通过 `runRollup(s)` 触发，或显式开启 `backgroundRollup(true)` 后由后台维护线程自动推进（默认关闭）；迟到数据推进 watermark 后不回算。
 - 段级标签索引是段内值字典（整段排除），不是逐标签倒排求交。
