@@ -11,11 +11,17 @@ public final class TsResult {
         private final long timestamp;
         private final double value;
         private final long count;
+        private final boolean nullValue;
 
         public Bucket(long timestamp, double value, long count) {
+            this(timestamp, value, count, false);
+        }
+
+        public Bucket(long timestamp, double value, long count, boolean nullValue) {
             this.timestamp = timestamp;
             this.value = value;
             this.count = count;
+            this.nullValue = nullValue;
         }
 
         public long timestamp() {
@@ -30,9 +36,14 @@ public final class TsResult {
             return count;
         }
 
+        /** 是否为空桶占位（fill = NULL / PREVIOUS 缺失前值 / LINEAR 两端缺失）。 */
+        public boolean isNull() {
+            return nullValue;
+        }
+
         @Override
         public String toString() {
-            return "Bucket{ts=" + timestamp + ", value=" + value + ", count=" + count + '}';
+            return "Bucket{ts=" + timestamp + ", value=" + (nullValue ? "null" : value) + ", count=" + count + '}';
         }
     }
 

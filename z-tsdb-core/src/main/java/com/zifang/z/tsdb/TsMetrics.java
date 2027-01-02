@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 内置观测：写入/查询计数与延迟、慢操作环形记录、flush、删除、WAL 字节等。
+ * 内置观测：写入/查询计数与延迟、慢操作环形记录、flush、删除、WAL 字节、去重、自动 flush、扫描点数等。
  */
 public final class TsMetrics {
     public record SlowOp(long timestampMillis, String op, double durationMs, boolean success, String error) {}
@@ -25,9 +25,14 @@ public final class TsMetrics {
     private long errors;
     private long slowCount;
     private long flushes;
+    private long autoFlushes;
     private long flushTimeMillis;
     private long deletes;
+    private long dedupedPoints;
     private long walBytes;
+    private long manifestCommits;
+    private long scannedPoints;
+    private long returnedPoints;
     private long totalLatencyNanos;
     private long maxLatencyNanos;
 
@@ -47,7 +52,13 @@ public final class TsMetrics {
     }
 
     public synchronized void recordQuery(long nanos, String detail) {
+        recordQuery(nanos, detail, 0, 0);
+    }
+
+    public synchronized void recordQuery(long nanos, String detail, long scanned, long returned) {
         queries++;
+        scannedPoints += scanned;
+        returnedPoints += returned;
         finish(nanos, detail == null ? "QUERY" : detail, true, null);
     }
 
@@ -61,12 +72,26 @@ public final class TsMetrics {
         flushTimeMillis += nanos / 1_000_000L;
     }
 
+    public synchronized void recordAutoFlush(long nanos) {
+        autoFlushes++;
+        flushes++;
+        flushTimeMillis += nanos / 1_000_000L;
+    }
+
     public synchronized void recordDelete(long removed) {
         deletes += removed;
     }
 
+    public synchronized void recordDedupe(long n) {
+        if (n > 0) dedupedPoints += n;
+    }
+
     public synchronized void addWalBytes(long bytes) {
         if (bytes > 0) walBytes += bytes;
+    }
+
+    public synchronized void recordManifestCommit(long n) {
+        if (n > 0) manifestCommits += n;
     }
 
     private void finish(long nanos, String op, boolean success, String error) {
@@ -113,9 +138,14 @@ public final class TsMetrics {
         m.put("slow_ops_total", slowCount);
         m.put("slow_op_threshold_ms", slowThresholdMillis);
         m.put("flushes_total", flushes);
+        m.put("auto_flushes_total", autoFlushes);
         m.put("flush_time_ms", flushTimeMillis);
         m.put("deletes_total", deletes);
+        m.put("points_deduped_total", dedupedPoints);
         m.put("wal_bytes_total", walBytes);
+        m.put("manifest_commits_total", manifestCommits);
+        m.put("query_scanned_points_total", scannedPoints);
+        m.put("query_returned_points_total", returnedPoints);
         m.put("latency_total_ms", Math.round(totalLatencyNanos / 1_000_000.0 * 1000.0) / 1000.0);
         m.put("latency_avg_ms", Math.round(averageLatencyMillis() * 1000.0) / 1000.0);
         m.put("latency_max_ms", Math.round(maxLatencyNanos / 1_000_000.0 * 1000.0) / 1000.0);

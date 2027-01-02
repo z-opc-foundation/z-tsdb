@@ -187,7 +187,8 @@ class TsdbTest {
     @Test
     void segmentsCompressionPersistenceAndWalRecovery(@TempDir Path dir) throws Exception {
         Path segDir = dir.resolve("segments");
-        Tsdb db1 = Tsdb.open(dir, 10_000);
+        // 模拟进程崩溃：db1 不 close、不释放独占锁（exclusiveLock=false）就被 db2 接管目录
+        Tsdb db1 = Tsdb.open(TsdbOptions.builder(dir).partitionMillis(10_000).exclusiveLock(false).build());
         for (int i = 0; i < 1000; i++) {
             db1.write("metric", 1_000_000L + i * 10L, tags("host", "h" + (i % 3), "env", "prod"),
                     fields("value", 100.0 + (i % 5), "count", (long) i));
